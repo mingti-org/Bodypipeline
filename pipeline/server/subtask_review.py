@@ -93,7 +93,7 @@ class SubtaskReview:
         return key, path, job
 
     def _source(self, path, snapshot):
-        key = digest({"path": str(path), "snapshot": snapshot, "reader": 3})
+        key = digest({"path": str(path), "snapshot": snapshot, "reader": 5})
         try:
             return self.store.get("subtask_source", key)["data"]
         except DomainError as exc:
@@ -118,7 +118,11 @@ class SubtaskReview:
         except subprocess.TimeoutExpired as exc:
             raise DomainError("读取 Subtask 超时，请稍后重试", 504) from exc
         if result.returncode:
-            raise DomainError("无法读取 Subtask：" + result.stderr[-1200:], 409)
+            detail = result.stderr.strip().splitlines()
+            message = (
+                detail[-1].removeprefix("ValueError: ") if detail else "读取器异常退出"
+            )
+            raise DomainError("无法读取标注：" + message[:1200], 409)
         try:
             data = json.loads(result.stdout)
         except ValueError as exc:
@@ -170,9 +174,14 @@ class SubtaskReview:
         )
         if stored is not None:
             try:
-                document = validate_document(
-                    TaskDocument.model_validate(stored), item["frames"]
-                )
+                if stored.get("version") == 2:
+                    from .annotation_contract import validate_annotation
+
+                    document = validate_annotation(stored, item["frames"])
+                else:
+                    document = validate_document(
+                        TaskDocument.model_validate(stored), item["frames"]
+                    )
             except ValidationError as exc:
                 raise DomainError(
                     "已保存的任务标注文档无效，请核对来源和历史草稿", 409
@@ -184,7 +193,7 @@ class SubtaskReview:
                 )
             return document
         templates = TemplateLibrary(self.store).read()["templates"]
-        template = next(
+        template = row.get("template_snapshot") or next(
             (t for t in templates if t["id"] == row.get("template_id")), None
         )
         if template is None:
@@ -225,6 +234,16 @@ class SubtaskReview:
             data = self._source(path, snapshot)
             item = self._episode(data, episode)
             row = self._draft(key, path, snapshot)
+            try:
+                self.store.get("annotation_episode", digest([dataset_id, episode]))
+            except DomainError as exc:
+                if exc.code != 404:
+                    raise
+            else:
+                raise DomainError(
+                    "此 Episode 已使用新工作区保存，请在统一标注工作区继续，避免旧客户端覆盖",
+                    409,
+                )
             self._check(row, body)
             segments = validate_segments(
                 [s.model_dump() for s in body.segments], item["frames"]
