@@ -2,7 +2,7 @@
   const key = "bodypipeline-theme";
   const cookieTheme = () => document.cookie.split("; ").find((value) => value.startsWith("bodypipeline_theme="))?.split("=")[1];
   const apply = (theme) => {
-    document.documentElement.dataset.theme = theme === "light" ? "light" : "dark";
+    document.documentElement.dataset.theme = theme === "dark" ? "dark" : "light";
     document.documentElement.style.colorScheme = document.documentElement.dataset.theme;
   };
   let saved;

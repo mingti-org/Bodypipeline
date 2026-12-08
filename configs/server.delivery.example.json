@@ -9,5 +9,7 @@
   "delivery_scan_seconds": 60,
   "delivery_retry_seconds": 300,
   "delivery_scan_batch_limit": 10,
+  "delivery_validation_mode": "full",
+  "delivery_accept_supersedes": false,
   "viewer_origin": "http://127.0.0.1:8082"
 }

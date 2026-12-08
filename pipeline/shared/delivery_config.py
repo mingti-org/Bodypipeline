@@ -15,6 +15,10 @@ def validate_delivery_config(settings):
         1 <= settings.delivery_scan_batch_limit <= 100
     ):
         raise ValueError("delivery_scan_batch_limit 应为 1–100 的整数")
+    if settings.delivery_validation_mode not in {"full", "fast"}:
+        raise ValueError("delivery_validation_mode 必须为 full 或 fast")
+    if type(settings.delivery_accept_supersedes) is not bool:
+        raise ValueError("delivery_accept_supersedes 必须为布尔值")
     if not isinstance(settings.delivery_sources, list):
         raise ValueError("delivery_sources 必须为列表")
     roots = [Path(p).expanduser().resolve() for p in settings.import_roots]

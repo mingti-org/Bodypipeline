@@ -15,6 +15,8 @@ dependencies = [
     "h5py>=3.11,<4",
     "numpy>=1.26,<3",
     "msgpack>=1.1,<2",
+    "pyarrow>=17,<22",
+    "tomli>=2; python_version < '3.11'",
 ]
 
 [dependency-groups]
@@ -30,7 +32,7 @@ embodied-pipeline = "pipeline.cli:main"
 include = ["pipeline*"]
 
 [tool.setuptools.package-data]
-pipeline = ["web/*", "client/replay_providers/*.sh", "server/*.patch", "server/viewer_ui/*"]
+pipeline = ["web/*", "web/client-pages/*", "client/replay_providers/*.sh", "server/*.patch", "server/viewer_ui/*"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

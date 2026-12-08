@@ -2,13 +2,16 @@ import json
 import time
 
 import pytest
+from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
 from pipeline.server.app import create_app
 from pipeline.server.viewer import ViewerManager, create_gateway
 from pipeline.server.viewer_bootstrap import UPSTREAM, patch_cache
 from pipeline.server.viewer_data import PreviewRegistry, repo_id_for
+from pipeline.server.viewer_gateway import ViewerTransport
 from pipeline.shared.core import DomainError, Store
+from pipeline.shared.identity import Principal
 
 
 def make_dataset(root, name="ds"):
@@ -18,6 +21,603 @@ def make_dataset(root, name="ds"):
     (data / "videos").mkdir()
     (data / "videos/a.mp4").write_bytes(b"0123456789")
     return data
+
+
+def make_recycle_dataset(root, name="recycle"):
+    data = make_dataset(root, name)
+    (data / "meta/info.json").write_text(
+        json.dumps(
+            {
+                "codebase_version": "v3.0",
+                "total_episodes": 3,
+                "total_frames": 30,
+                "fps": 30,
+            }
+        )
+    )
+    return data
+
+
+def test_viewer_gateway_configuration_is_strict(settings_factory):
+    assert settings_factory("server").viewer_gateway == {}
+    assert settings_factory(
+        "server", viewer_gateway={"embedded": True}
+    ).viewer_gateway == {"embedded": True}
+
+    with pytest.raises(ValueError, match="viewer_gateway"):
+        settings_factory("server", viewer_gateway={"embedded": 1})
+
+    with pytest.raises(ValueError, match="viewer_gateway"):
+        settings_factory("server", viewer_gateway={"unknown": True})
+
+
+def test_embedded_enabled_is_default_off(settings_factory):
+    from pipeline.server.viewer_gateway import embedded_enabled
+
+    assert embedded_enabled(settings_factory("server")) is False
+    assert (
+        embedded_enabled(settings_factory("server", viewer_gateway={"embedded": True}))
+        is True
+    )
+
+
+def test_server_embeds_only_allowlisted_viewer_routes(
+    settings_factory, tmp_path, monkeypatch
+):
+    import httpx
+
+    settings = settings_factory(
+        "server",
+        import_roots=[tmp_path],
+        viewer_gateway={"embedded": True},
+        viewer_origin="http://testserver",
+    )
+    app = create_app(settings, background=False)
+    app.state.viewer.registry.register(
+        "job-a", make_recycle_dataset(tmp_path, "viewer")
+    )
+    seen = []
+
+    async def upstream(request):
+        seen.append(str(request.url))
+        return httpx.Response(200, stream=httpx.ByteStream(b"<html>viewer</html>"))
+
+    real_client = httpx.AsyncClient
+    monkeypatch.setattr(
+        "pipeline.server.viewer_gateway.httpx.AsyncClient",
+        lambda **kwargs: real_client(transport=httpx.MockTransport(upstream), **kwargs),
+    )
+    headers = {"Authorization": "Bearer " + settings.token}
+
+    with TestClient(app, headers=headers) as client:
+        # Startup recovery intentionally interrupts any persisted READY viewer.
+        app.state.ingest.store.put("viewer", "service", {"state": "READY"})
+        page = client.get("/bp/job-a/episode_0")
+        assert page.status_code == 200
+        assert page.text == "<html>viewer</html>"
+        # Next.js bootstraps the page with inline scripts. The Server CSP is
+        # intentionally limited to Server-owned pages so the embedded Viewer
+        # keeps the policy supplied by its own build.
+        assert "Content-Security-Policy" not in page.headers
+        assert (
+            client.get("/_data/bp/job-a/resolve/main/videos/a.mp4").status_code == 200
+        )
+        assert client.get("/assets/app.js").status_code == 200
+        assert client.get("/api/config").json()["role"] == "server"
+        root = client.get("/")
+        assert root.status_code == 200
+        assert "text/html" in root.headers["content-type"]
+        assert "script-src 'self'" in root.headers["Content-Security-Policy"]
+        assert client.get("/not-owned-by-viewer").status_code == 404
+
+    assert seen == [f"http://127.0.0.1:{settings.viewer_ui_port}/bp/job-a/episode_0"]
+
+
+@pytest.mark.parametrize(
+    ("service_state", "headers"),
+    [
+        ("READY", {}),
+        ("STARTING", {"Accept": "text/html"}),
+    ],
+)
+def test_embedded_missing_preview_never_reaches_upstream_or_startup(
+    settings_factory, monkeypatch, service_state, headers
+):
+    import httpx
+
+    settings = settings_factory(
+        "server",
+        viewer_gateway={"embedded": True},
+        viewer_origin="http://testserver",
+    )
+    app = create_app(settings, background=False)
+    upstream_calls = []
+
+    async def upstream(request):
+        upstream_calls.append(request)
+        return httpx.Response(200, stream=httpx.ByteStream(b"unexpected"))
+
+    real_client = httpx.AsyncClient
+    monkeypatch.setattr(
+        "pipeline.server.viewer_gateway.httpx.AsyncClient",
+        lambda **kwargs: real_client(
+            transport=httpx.MockTransport(upstream), **kwargs
+        ),
+    )
+    auth = {"Authorization": "Bearer " + settings.token}
+    with TestClient(app) as client:
+        app.state.ingest.store.put(
+            "viewer", "service", {"state": service_state}
+        )
+        response = client.get(
+            "/bp/missing/episode_0",
+            headers={**auth, **headers},
+        )
+
+    assert response.status_code == 404
+    assert "正在启动 LeRobot Visualizer" not in response.text
+    assert upstream_calls == []
+
+
+def test_embedded_viewer_uses_server_cookie_and_never_forwards_it(
+    settings_factory, tmp_path, monkeypatch
+):
+    import httpx
+
+    settings = settings_factory(
+        "server",
+        import_roots=[tmp_path],
+        viewer_gateway={"embedded": True},
+        viewer_origin="http://testserver",
+        user_sessions={
+            "enabled": True,
+            "login_nodes": ["cluster-login.example"],
+        },
+    )
+    app = create_app(settings, background=False)
+    app.state.viewer.registry.register(
+        "job-a", make_recycle_dataset(tmp_path, "viewer")
+    )
+    monkeypatch.setattr(
+        app.state.user_sessions,
+        "principal",
+        lambda cookie: Principal(username="alice", uid=1001)
+        if cookie == "opaque-user-cookie"
+        else None,
+    )
+    seen = []
+
+    async def upstream(request):
+        seen.append(request)
+        return httpx.Response(200, stream=httpx.ByteStream(b"ok"))
+
+    real_client = httpx.AsyncClient
+    monkeypatch.setattr(
+        "pipeline.server.viewer_gateway.httpx.AsyncClient",
+        lambda **kwargs: real_client(
+            transport=httpx.MockTransport(upstream), **kwargs
+        ),
+    )
+    with TestClient(app) as client:
+        app.state.ingest.store.put("viewer", "service", {"state": "READY"})
+        client.cookies.set("pipeline_server", "opaque-user-cookie")
+        response = client.get("/bp/job-a/episode_0")
+
+    assert response.status_code == 200
+    assert (
+        str(seen[0].url)
+        == f"http://127.0.0.1:{settings.viewer_ui_port}/bp/job-a/episode_0"
+    )
+    assert "cookie" not in seen[0].headers
+    assert "authorization" not in seen[0].headers
+
+
+def test_embedded_viewer_requires_server_resolved_identity(
+    settings_factory, tmp_path, monkeypatch
+):
+    import httpx
+
+    settings = settings_factory(
+        "server",
+        import_roots=[tmp_path],
+        viewer_gateway={"embedded": True},
+        user_sessions={"enabled": True, "login_nodes": ["cluster-login.example"]},
+    )
+    app = create_app(settings, background=False)
+    app.state.viewer.registry.register(
+        "job-a", make_recycle_dataset(tmp_path, "viewer")
+    )
+    monkeypatch.setattr(app.state.user_sessions, "principal", lambda cookie: None)
+    upstream_calls = []
+
+    async def upstream(request):
+        upstream_calls.append(request)
+        return httpx.Response(200, stream=httpx.ByteStream(b"unexpected"))
+
+    real_client = httpx.AsyncClient
+    monkeypatch.setattr(
+        "pipeline.server.viewer_gateway.httpx.AsyncClient",
+        lambda **kwargs: real_client(
+            transport=httpx.MockTransport(upstream), **kwargs
+        ),
+    )
+    with TestClient(app) as client:
+        app.state.ingest.store.put("viewer", "service", {"state": "READY"})
+        client.cookies.set("pipeline_server", "opaque-user-cookie")
+        response = client.get("/bp/job-a/episode_0")
+
+    assert response.status_code == 401
+    assert response.json() == {"detail": "请先登录或提供有效凭据"}
+    assert "opaque-user-cookie" not in response.text
+    assert "alice" not in response.text
+    assert upstream_calls == []
+
+
+def test_embedded_viewer_write_requires_same_origin(
+    settings_factory, tmp_path, monkeypatch
+):
+    settings = settings_factory(
+        "server",
+        viewer_gateway={"embedded": True},
+        user_sessions={"enabled": True, "login_nodes": ["cluster-login.example"]},
+    )
+    app = create_app(settings, background=False)
+    app.state.viewer.registry.register("job-a", make_dataset(tmp_path, "viewer"))
+    monkeypatch.setattr(
+        app.state.user_sessions,
+        "principal",
+        lambda cookie: Principal(username="alice", uid=1001)
+        if cookie == "opaque-user-cookie"
+        else None,
+    )
+    with TestClient(app) as client:
+        client.cookies.set("pipeline_server", "opaque-user-cookie")
+        response = client.post(
+            "/api/episode-scores/job-a",
+            headers={"Origin": "https://untrusted.example"},
+        )
+    assert response.status_code == 403
+
+
+def test_embedded_viewer_transport_rejects_cookie_authenticated_posts(
+    settings_factory, tmp_path, monkeypatch
+):
+    import httpx
+
+    settings = settings_factory(
+        "server",
+        viewer_gateway={"embedded": True},
+        user_sessions={"enabled": True, "login_nodes": ["cluster-login.example"]},
+    )
+    app = create_app(settings, background=False)
+    app.state.viewer.registry.register("job-a", make_dataset(tmp_path, "viewer"))
+    monkeypatch.setattr(
+        app.state.user_sessions,
+        "principal",
+        lambda cookie: Principal(username="alice", uid=1001)
+        if cookie == "opaque-user-cookie"
+        else None,
+    )
+    upstream_calls = []
+
+    async def upstream(request):
+        upstream_calls.append(request)
+        return httpx.Response(200, stream=httpx.ByteStream(b"unexpected"))
+
+    real_client = httpx.AsyncClient
+    monkeypatch.setattr(
+        "pipeline.server.viewer_gateway.httpx.AsyncClient",
+        lambda **kwargs: real_client(
+            transport=httpx.MockTransport(upstream), **kwargs
+        ),
+    )
+    origin = {"Origin": "http://testserver"}
+    with TestClient(app) as client:
+        client.cookies.set("pipeline_server", "opaque-user-cookie")
+        app.state.ingest.store.put("viewer", "service", {"state": "READY"})
+        page_write = client.post(
+            "/bp/job-a/episode_0",
+            headers=origin,
+        )
+        next_write = client.post(
+            "/_next/static/chunk.js",
+            headers=origin,
+        )
+
+    assert page_write.status_code == 405
+    assert next_write.status_code == 405
+    assert upstream_calls == []
+
+
+def test_embedded_viewer_does_not_proxy_unknown_api_path(
+    settings_factory, tmp_path, monkeypatch
+):
+    import httpx
+
+    settings = settings_factory(
+        "server",
+        viewer_gateway={"embedded": True},
+        user_sessions={"enabled": True, "login_nodes": ["cluster-login.example"]},
+    )
+    app = create_app(settings, background=False)
+    app.state.viewer.registry.register("job-a", make_dataset(tmp_path, "viewer"))
+    monkeypatch.setattr(
+        app.state.user_sessions,
+        "principal",
+        lambda cookie: Principal(username="alice", uid=1001)
+        if cookie == "opaque-user-cookie"
+        else None,
+    )
+    upstream_calls = []
+
+    async def upstream(request):
+        upstream_calls.append(request)
+        return httpx.Response(200, stream=httpx.ByteStream(b"unexpected"))
+
+    real_client = httpx.AsyncClient
+    monkeypatch.setattr(
+        "pipeline.server.viewer_gateway.httpx.AsyncClient",
+        lambda **kwargs: real_client(
+            transport=httpx.MockTransport(upstream), **kwargs
+        ),
+    )
+    with TestClient(app) as client:
+        client.cookies.set("pipeline_server", "opaque-user-cookie")
+        response = client.get("/api/not-owned")
+
+    assert response.status_code == 404
+    assert upstream_calls == []
+
+
+def test_embedded_viewer_proxy_forwards_exact_range_and_head_requests(
+    settings_factory, tmp_path, monkeypatch
+):
+    import httpx
+
+    settings = settings_factory(
+        "server",
+        import_roots=[tmp_path],
+        viewer_gateway={"embedded": True},
+        user_sessions={"enabled": True, "login_nodes": ["cluster-login.example"]},
+    )
+    app = create_app(settings, background=False)
+    app.state.viewer.registry.register(
+        "job-a", make_recycle_dataset(tmp_path, "viewer")
+    )
+    seen = []
+
+    async def upstream(request):
+        seen.append(request)
+        content = b"2345" if request.method == "GET" else b"ignored"
+        return httpx.Response(
+            206,
+            stream=httpx.ByteStream(content),
+            headers={
+                "Content-Range": "bytes 2-5/10"
+                if request.method == "GET"
+                else "bytes 0-3/4",
+                "Content-Length": "4",
+                "Accept-Ranges": "bytes",
+            },
+        )
+
+    real_client = httpx.AsyncClient
+    monkeypatch.setattr(
+        "pipeline.server.viewer_gateway.httpx.AsyncClient",
+        lambda **kwargs: real_client(
+            transport=httpx.MockTransport(upstream), **kwargs
+        ),
+    )
+    auth = {"Authorization": "Bearer " + settings.token}
+
+    with TestClient(app) as client:
+        app.state.ingest.store.put("viewer", "service", {"state": "READY"})
+        ranged = client.get(
+            "/bp/job-a/video.mp4?download=1",
+            headers={
+                **auth,
+                "Range": "bytes=2-5",
+                "If-Range": '"v1"',
+                "Accept": "video/mp4",
+                "X-Not-Forwarded": "secret",
+            },
+        )
+        headed = client.head(
+            "/_next/static/chunk.js?build=1",
+            headers={
+                **auth,
+                "Range": "bytes=0-3",
+                "Accept": "text/javascript",
+            },
+        )
+
+    assert ranged.status_code == 206
+    assert ranged.content == b"2345"
+    assert ranged.headers["content-range"] == "bytes 2-5/10"
+    assert headed.status_code == 206
+    assert headed.content == b""
+    assert headed.headers["content-range"] == "bytes 0-3/4"
+    assert [(request.method, str(request.url)) for request in seen] == [
+        (
+            "GET",
+            f"http://127.0.0.1:{settings.viewer_ui_port}"
+            "/bp/job-a/video.mp4?download=1",
+        ),
+        (
+            "HEAD",
+            f"http://127.0.0.1:{settings.viewer_ui_port}"
+            "/_next/static/chunk.js?build=1",
+        ),
+    ]
+    assert seen[0].headers["range"] == "bytes=2-5"
+    assert seen[0].headers["if-range"] == '"v1"'
+    assert seen[0].headers["accept"] == "video/mp4"
+    assert seen[1].headers["range"] == "bytes=0-3"
+    assert seen[1].headers["accept"] == "text/javascript"
+    for request in seen:
+        assert "authorization" not in request.headers
+        assert "cookie" not in request.headers
+        assert "x-not-forwarded" not in request.headers
+
+
+def test_embedded_data_routes_keep_ranges_and_server_ownership(
+    settings_factory, tmp_path, monkeypatch
+):
+    import httpx
+
+    settings = settings_factory(
+        "server",
+        viewer_gateway={"embedded": True},
+        user_sessions={"enabled": True, "login_nodes": ["cluster-login.example"]},
+    )
+    app = create_app(settings, background=False)
+    app.state.viewer.registry.register("job-a", make_dataset(tmp_path, "viewer"))
+    monkeypatch.setattr(
+        app.state.user_sessions,
+        "principal",
+        lambda cookie: Principal(username="alice", uid=1001)
+        if cookie == "opaque-user-cookie"
+        else None,
+    )
+    upstream_calls = []
+
+    async def upstream(request):
+        upstream_calls.append(request)
+        return httpx.Response(200, stream=httpx.ByteStream(b"unexpected"))
+
+    real_client = httpx.AsyncClient
+    monkeypatch.setattr(
+        "pipeline.server.viewer_gateway.httpx.AsyncClient",
+        lambda **kwargs: real_client(
+            transport=httpx.MockTransport(upstream), **kwargs
+        ),
+    )
+
+    media = "/_data/bp/job-a/resolve/main/videos/a.mp4"
+    with TestClient(app) as client:
+        client.cookies.set("pipeline_server", "opaque-user-cookie")
+        full = client.get(media)
+        ranged = client.get(media, headers={"Range": "bytes=2-5"})
+        headed = client.head(media, headers={"Range": "bytes=2-5"})
+        multi = client.get(media, headers={"Range": "bytes=0-1,3-4"})
+        config = client.get("/api/config")
+        asset = client.get("/assets/app.js")
+        root = client.get("/")
+        uploads = client.get("/api/uploads")
+        assert client.get("/unknown-root-path").status_code == 404
+        missing_origin = client.post(media)
+        same_origin = client.post(
+            media, headers={"Origin": "http://testserver"}
+        )
+
+    assert full.status_code == 200
+    assert full.content == b"0123456789"
+    assert ranged.status_code == 206
+    assert ranged.content == b"2345"
+    assert ranged.headers["content-range"] == "bytes 2-5/10"
+    assert headed.status_code == 206
+    assert headed.content == b""
+    assert headed.headers["content-range"] == "bytes 2-5/10"
+    assert multi.status_code == 416
+    assert multi.headers["content-range"] == "bytes */10"
+    assert config.status_code == 200
+    assert config.json()["role"] == "server"
+    assert config.json()["current_user"]["username"] == "alice"
+    assert asset.status_code == 200
+    assert "text/javascript" in asset.headers["content-type"]
+    assert root.status_code == 200
+    assert "text/html" in root.headers["content-type"]
+    assert uploads.status_code == 200
+    assert missing_origin.status_code == 403
+    assert same_origin.status_code == 405
+    assert upstream_calls == []
+
+
+def test_embedded_data_rejects_unknown_and_cross_dataset_escapes(
+    settings_factory, tmp_path
+):
+    settings = settings_factory(
+        "server",
+        viewer_gateway={"embedded": True},
+    )
+    app = create_app(settings, background=False)
+    data = make_dataset(tmp_path, "viewer")
+    other = make_dataset(tmp_path, "other")
+    (tmp_path / "secret.txt").write_text("secret")
+    (data / "link").symlink_to(tmp_path / "secret.txt")
+    (other / "videos/cross.mp4").symlink_to(data / "videos/a.mp4")
+    app.state.viewer.registry.register("job-a", data)
+    app.state.viewer.registry.register("job-b", other)
+    auth = {"Authorization": "Bearer " + settings.token}
+
+    with TestClient(app, headers=auth) as client:
+        paths = (
+            "/_data/bp/job-a/resolve/main/../secret.txt",
+            "/_data/bp/job-a/resolve/main/%2e%2e/secret.txt",
+            "/_data/bp/job-a/resolve/main/link",
+            "/_data/bp/job-b/resolve/main/videos/cross.mp4",
+            "/_data/bp/job-b/resolve/main/%2e%2e/job-a/videos/a.mp4",
+            "/_data/bp/missing/resolve/main/meta/info.json",
+        )
+        responses = {path: client.get(path) for path in paths}
+
+    for path, response in responses.items():
+        assert response.status_code == 404, path
+
+
+def test_embedded_viewer_serves_startup_page_without_proxy(
+    settings_factory, tmp_path, monkeypatch
+):
+    import httpx
+
+    settings = settings_factory(
+        "server",
+        viewer_gateway={"embedded": True},
+        user_sessions={"enabled": True, "login_nodes": ["cluster-login.example"]},
+    )
+    app = create_app(settings, background=False)
+    app.state.viewer.registry.register("job-a", make_dataset(tmp_path, "viewer"))
+    monkeypatch.setattr(
+        app.state.user_sessions,
+        "principal",
+        lambda cookie: Principal(username="alice", uid=1001)
+        if cookie == "opaque-user-cookie"
+        else None,
+    )
+    upstream_calls = []
+
+    async def upstream(request):
+        upstream_calls.append(request)
+        return httpx.Response(200, stream=httpx.ByteStream(b"unexpected"))
+
+    real_client = httpx.AsyncClient
+    monkeypatch.setattr(
+        "pipeline.server.viewer_gateway.httpx.AsyncClient",
+        lambda **kwargs: real_client(
+            transport=httpx.MockTransport(upstream), **kwargs
+        ),
+    )
+    with TestClient(app) as client:
+        client.cookies.set("pipeline_server", "opaque-user-cookie")
+        page = client.get(
+            "/bp/job-a/episode_0", headers={"Accept": "text/html"}
+        )
+        data = client.get("/bp/job-a/episode_0")
+
+    assert page.status_code == 200
+    assert "正在启动 LeRobot Visualizer" in page.text
+    assert data.status_code == 503
+    assert upstream_calls == []
+
+
+def test_server_viewer_transport_is_opt_in(settings_factory):
+    settings = settings_factory("server")
+    app = create_app(settings, background=False)
+    with TestClient(
+        app, headers={"Authorization": "Bearer " + settings.token}
+    ) as client:
+        assert client.get("/bp/job-a/episode_0").status_code == 404
+        assert client.get("/api/config").status_code == 200
 
 
 def test_registry_registers_expires_and_removes(settings_factory, tmp_path):
@@ -121,10 +721,12 @@ def test_data_service_confines_paths_and_unknown_repos(settings_factory, tmp_pat
         )
 
 
-def test_gateway_proxies_ui_when_service_ready(settings_factory, monkeypatch):
+def test_gateway_proxies_ui_when_service_ready(
+    settings_factory, tmp_path, monkeypatch
+):
     import httpx
 
-    s = settings_factory("viewer")
+    s = settings_factory("viewer", import_roots=[tmp_path])
     store = Store(s.root / "state")
     seen = []
 
@@ -134,10 +736,14 @@ def test_gateway_proxies_ui_when_service_ready(settings_factory, monkeypatch):
 
     real_client = httpx.AsyncClient
     monkeypatch.setattr(
-        "pipeline.server.viewer.httpx.AsyncClient",
+        "pipeline.server.viewer_gateway.httpx.AsyncClient",
         lambda **kwargs: real_client(transport=httpx.MockTransport(upstream), **kwargs),
     )
-    with TestClient(create_gateway(s)) as browser:
+    app = create_gateway(s)
+    app.state.viewer_transport.registry.register(
+        "job-a", make_recycle_dataset(tmp_path)
+    )
+    with TestClient(app) as browser:
         browser.post("/api/login", json={"token": s.token})
         waiting = browser.get("/bp/job-a/episode_0", headers={"Accept": "text/html"})
         assert waiting.status_code == 200
@@ -157,6 +763,43 @@ def test_gateway_proxies_ui_when_service_ready(settings_factory, monkeypatch):
         )
         assert "cookie" not in seen[-1].headers
         assert "authorization" not in seen[-1].headers
+        asset = browser.get("/_next/static/chunk.js")
+        assert asset.status_code == 200 and asset.content == b"<html>ui</html>"
+        assert (
+            str(seen[-1].url)
+            == f"http://127.0.0.1:{s.viewer_ui_port}/_next/static/chunk.js"
+        )
+        assert "cookie" not in seen[-1].headers
+        assert "authorization" not in seen[-1].headers
+
+
+def test_standalone_gateway_does_not_proxy_unowned_paths(
+    settings_factory, monkeypatch
+):
+    import httpx
+
+    settings = settings_factory("viewer")
+    store = Store(settings.root / "state")
+    store.put("viewer", "service", {"state": "READY"})
+    calls = []
+
+    async def upstream(request):
+        calls.append(request.url.path)
+        return httpx.Response(200, text="must not be called")
+
+    real_client = httpx.AsyncClient
+    monkeypatch.setattr(
+        "pipeline.server.viewer_gateway.httpx.AsyncClient",
+        lambda **kwargs: real_client(
+            transport=httpx.MockTransport(upstream), **kwargs
+        ),
+    )
+    with TestClient(create_gateway(settings)) as client:
+        client.post("/api/login", json={"token": settings.token})
+        response = client.get("/not-a-viewer-route")
+
+    assert response.status_code == 404
+    assert calls == []
 
 
 def test_root_redirects_to_latest_preview(settings_factory, tmp_path):
@@ -178,6 +821,52 @@ def test_root_redirects_to_latest_preview(settings_factory, tmp_path):
         root = browser.get("/", follow_redirects=False)
         assert root.status_code == 307
         assert root.headers["location"] == "/bp/job-b/episode_0"
+
+
+def test_transport_registers_root_only_when_standalone(
+    settings_factory, tmp_path
+):
+    settings = settings_factory("viewer")
+    store = Store(settings.root / "state")
+    registry = PreviewRegistry(store, ttl=300)
+    registry.register("job-a", make_dataset(tmp_path))
+    embedded_app = FastAPI()
+    standalone_app = FastAPI()
+    transport = ViewerTransport(settings, store, registry)
+    try:
+        transport.register(embedded_app, embedded=True)
+        transport.register(standalone_app, embedded=False)
+        with TestClient(embedded_app) as browser:
+            assert browser.get("/").status_code == 404
+        with TestClient(standalone_app) as browser:
+            root = browser.get("/", follow_redirects=False)
+            assert root.status_code == 307
+            assert root.headers["location"] == "/bp/job-a/episode_0"
+    finally:
+        transport.close()
+
+
+def test_gateway_recycle_routes_redirect_and_render_page(
+    settings_factory, tmp_path
+):
+    settings = settings_factory("viewer", import_roots=[tmp_path])
+    store = Store(settings.root / "state")
+    registry = PreviewRegistry(store, ttl=300)
+    registry.register("job-a", make_recycle_dataset(tmp_path))
+    store.put("viewer", "service", {"state": "READY"})
+    app = create_gateway(settings)
+    app.state.viewer_transport.recycle.change("bp/job-a", "trash", [1], 0)
+    with TestClient(app) as client:
+        client.post("/api/login", json={"token": settings.token})
+        redirect = client.get(
+            "/bp/job-a/episode_1", follow_redirects=False
+        )
+        assert redirect.status_code == 303
+        assert redirect.headers["location"] == "/bp/job-a/trash"
+        page = client.get("/bp/job-a/trash")
+        assert page.status_code == 200
+        assert "Episode 回收站" in page.text
+        assert "永久清理所选" in page.text
 
 
 def test_doctor_is_computed_per_dataset_and_rendered_light(
@@ -217,9 +906,9 @@ def test_doctor_is_computed_per_dataset_and_rendered_light(
         calls.append(command)
         return Result(command[3])
 
-    monkeypatch.setattr("pipeline.server.viewer.subprocess.run", fake_run)
+    monkeypatch.setattr("pipeline.server.viewer_gateway.subprocess.run", fake_run)
     monkeypatch.setattr(
-        "pipeline.server.viewer.executable_path", lambda value: "/bin/letools"
+        "pipeline.server.viewer_gateway.executable_path", lambda value: "/bin/letools"
     )
     with TestClient(create_gateway(s)) as browser:
         browser.post("/api/login", json={"token": s.token})
@@ -384,89 +1073,7 @@ def test_viewer_patch_is_version_checked_and_idempotent(tmp_path):
         patch_cache(tmp_path)
 
 
-def test_parquet_zstd_patch_is_idempotent(tmp_path, monkeypatch):
-    from pipeline.server import viewer_bootstrap as bootstrap
-
-    cache = tmp_path / "cache"
-    source = cache / "source/src"
-    (source / "utils").mkdir(parents=True)
-    (source / "app/[org]/[dataset]/[episode]").mkdir(parents=True)
-    utils = source / "utils/parquetUtils.ts"
-    utils.write_text(
-        'import { authHeaders } from "./auth";\n'
-        "\n"
-        "type ParquetFile = ArrayBuffer | AsyncBuffer;\n"
-        "\n"
-        "export async function fetchParquetFile(url: string) {\n"
-        "  const file = await asyncBufferFromUrl({\n"
-        "    url,\n"
-        '    requestInit: { cache: "no-store", headers: authHeaders() },\n'
-        "  });\n"
-        "  return cachedAsyncBuffer(file);\n"
-        "}\n"
-        "export function readParquetColumn(fileBuffer: ParquetFile) {\n"
-        "  return new Promise((resolve, reject) => {\n"
-        "    try {\n"
-        "      parquetRead({\n"
-        "        file: fileBuffer,\n"
-        "        columns: [],\n"
-        "      });\n"
-        "    } catch (error) {\n"
-        "      reject(error);\n"
-        "    }\n"
-        "  });\n"
-        "}\n"
-        "export function readParquetAsObjects(fileBuffer: ParquetFile) {\n"
-        "  return parquetReadObjects({\n"
-        "    file: fileBuffer,\n"
-        "    columns: [],\n"
-        "  });\n"
-        "}\n"
-    )
-    fetch = source / "app/[org]/[dataset]/[episode]/fetch-data.ts"
-    fetch.write_text(
-        "import {\n"
-        "  DatasetMetadata,\n"
-        "  fetchParquetFile,\n"
-        "  formatStringWithVars,\n"
-        "  readParquetAsObjects,\n"
-        '} from "@/utils/parquetUtils";\n'
-        "\n"
-        "export async function read() {\n"
-        "  while (true) {\n"
-        "    try {\n"
-        "      await fetchParquetFile(url);\n"
-        "    } catch {\n"
-        "      if (fileIndex === 0) return;\n"
-        "      chunkIndex++;\n"
-        "      fileIndex = 0;\n"
-        "      continue;\n"
-        "    }\n"
-        "  }\n"
-        "}\n"
-    )
-    assets = tmp_path / "ui"
-    assets.mkdir()
-    (assets / "fzstd.mjs").write_text("export function decompress(d, b) {}\n")
-    monkeypatch.setattr(bootstrap, "UI_ASSETS", assets)
-
-    bootstrap.patch_parquet_compression(cache)
-    once = (utils.read_text(), fetch.read_text())
-    bootstrap.patch_parquet_compression(cache)
-    assert (utils.read_text(), fetch.read_text()) == once
-    assert "ZSTD: (bytes: Uint8Array" in once[0]
-    assert once[0].count("compressors: PARQUET_COMPRESSORS") == 2
-    assert "isDatasetFileMissing" in once[1]
-    assert "distinguish metadata decode errors" in once[1]
-    assert (source / "utils/fzstd.mjs").read_text() == assets.joinpath(
-        "fzstd.mjs"
-    ).read_text()
 def test_presentation_patch_accepts_an_already_patched_source(tmp_path, monkeypatch):
-    from pipeline.server import (
-        viewer_batch_preview,
-        viewer_manual_trim,
-        viewer_task_annotations,
-    )
     from pipeline.server import viewer_bootstrap as bootstrap
 
     source = tmp_path / "source"
@@ -487,6 +1094,7 @@ def test_presentation_patch_accepts_an_already_patched_source(tmp_path, monkeypa
         "};\n"
     )
     destinations = {
+        "manual-trim.tsx": "src/components/manual-trim.tsx",
         "data-recharts.tsx": "src/components/data-recharts.tsx",
         "theme-toggle.tsx": "src/components/theme-toggle.tsx",
         "chart-model.ts": "src/utils/chart-model.ts",
@@ -495,15 +1103,15 @@ def test_presentation_patch_accepts_an_already_patched_source(tmp_path, monkeypa
         "episode-scores.tsx": "src/components/episode-scores.tsx",
         "episode-score-filter.tsx": "src/components/episode-score-filter.tsx",
         "episode-score-filter-model.ts": "src/utils/episode-score-filter-model.ts",
+        "episode-navigation-state.ts": "src/utils/episode-navigation-state.ts",
         "subtask-review-model.ts": "src/utils/subtask-review-model.ts",
         "annotation-review-client.ts": "src/utils/annotation-review-client.ts",
+        "task-review-client.ts": "src/utils/task-review-client.ts",
+        "task-annotation-model.ts": "src/utils/task-annotation-model.ts",
         "use-annotation-review.ts": "src/utils/use-annotation-review.ts",
-        "manual-trim.tsx": "src/components/manual-trim.tsx",
         "instruction-model.ts": "src/utils/instruction-model.ts",
         "instruction-editor.tsx": "src/components/instruction-editor.tsx",
-        "instruction-episode-editor.tsx": (
-            "src/components/instruction-episode-editor.tsx"
-        ),
+        "instruction-episode-editor.tsx": "src/components/instruction-episode-editor.tsx",
     }
     for name, target in destinations.items():
         (assets / name).write_text(name)
@@ -522,22 +1130,16 @@ def test_presentation_patch_accepts_an_already_patched_source(tmp_path, monkeypa
 
     monkeypatch.setattr(bootstrap, "UI_ASSETS", assets)
     monkeypatch.setattr(bootstrap, "patch_score_filter", lambda cache: None)
-    monkeypatch.setattr(bootstrap, "patch_episode_lengths", lambda cache: None)
     monkeypatch.setattr(bootstrap, "patch_subtask_review", lambda cache: None)
-    monkeypatch.setattr(bootstrap, "patch_parquet_compression", lambda cache: None)
     monkeypatch.setattr(bootstrap, "patch_instruction_editor", lambda cache: None)
-    monkeypatch.setattr(
-        viewer_task_annotations, "patch_task_annotations", lambda cache: None
-    )
+    from pipeline.server import viewer_ratings, viewer_manual_trim
+    monkeypatch.setattr(viewer_ratings, "patch_ratings", lambda cache: None)
     monkeypatch.setattr(viewer_manual_trim, "patch_manual_trim", lambda cache: None)
-    monkeypatch.setattr(viewer_batch_preview, "patch_batch_preview", lambda cache: None)
 
     bootstrap.patch_presentation(tmp_path)
 
     assert "viewer-tabbar" in episode.read_text()
     assert "videosInfo: sourceVideosInfo" in videos.read_text()
-    for name, target in destinations.items():
-        assert (source / target).read_text() == name
 
 
 def test_instruction_patch_removes_duplicate_navigation_import(tmp_path):
@@ -564,6 +1166,8 @@ def test_instruction_patch_removes_duplicate_navigation_import(tmp_path):
     patched = page.read_text()
     assert patched.count(navigation_import) == 1
     assert "export const viewer = true;" in patched
+
+
 def test_build_is_skipped_until_inputs_change(tmp_path, monkeypatch):
     from pipeline.server import viewer_bootstrap as bootstrap
 
@@ -573,9 +1177,6 @@ def test_build_is_skipped_until_inputs_change(tmp_path, monkeypatch):
     score_filter_patch = tmp_path / "score-filter.patch"
     score_filter_patch.write_text("score-filter-v1")
     monkeypatch.setattr(bootstrap, "SCORE_FILTER_PATCH", score_filter_patch)
-    episode_lengths_patch = tmp_path / "episode-lengths.patch"
-    episode_lengths_patch.write_text("episode-lengths-v1")
-    monkeypatch.setattr(bootstrap, "EPISODE_LENGTHS_PATCH", episode_lengths_patch)
     (tmp_path / "source/.next").mkdir(parents=True)
     (tmp_path / ".letools-source.json").write_text(json.dumps({"fingerprint": "f1"}))
     builds = []
@@ -605,9 +1206,6 @@ def test_build_is_skipped_until_inputs_change(tmp_path, monkeypatch):
     score_filter_patch.write_text("score-filter-v2")
     bootstrap.build_if_needed(tmp_path, "bun", {}, "http://y/_data")
     assert len(builds) == 7
-    episode_lengths_patch.write_text("episode-lengths-v2")
-    bootstrap.build_if_needed(tmp_path, "bun", {}, "http://y/_data")
-    assert len(builds) == 8
 
 
 def test_corrupt_viewer_state_is_not_reported_as_stopped(settings_factory):

@@ -15,7 +15,9 @@
   ],
   "delivery_scan_seconds": 60,
   "delivery_retry_seconds": 300,
-  "delivery_scan_batch_limit": 10
+  "delivery_scan_batch_limit": 10,
+  "delivery_validation_mode": "full",
+  "delivery_accept_supersedes": false
 }
 ```
 
@@ -23,6 +25,16 @@
 各源不可重叠；缺少目录时仅告警，不在共享目录自动新建。默认为不启用扫描。
 需要已有 LeTools Python 工具链中的 PyArrow、PyAV，不增加 API 虚拟环境依赖。
 `command_timeout` 限制每批结构及全视频解码验证的时间。
+
+`delivery_validation_mode` 默认是 `full`，执行文件 SHA-256 和逐帧视频解码。
+仅对受信任、已保证内容不可变的来源可设为 `fast`：保留 READY、清单、
+文件大小、路径结构、字段 Schema、索引、episode 和登记冲突检查，跳过全量
+SHA-256 校验及视频逐帧解码。`fast` 模式不能发现文件内容被同尺寸替换，也不能
+发现视频文件内部损坏，不应作为不受信任外部数据的默认配置。
+
+`delivery_accept_supersedes` 默认是 `false`。设为 `true` 表示管理员已审查该
+可信扫描源中的替代关系，允许 `supersedes_delivery_id` 非空的批次登记；旧批次
+仍保留，不会被自动删除或隐藏。
 
 ## 生产者目录与完成协议
 
@@ -80,12 +92,6 @@ schema ID、清单哈希和 `immutable_delivery: true`。
 job ID 由 delivery_id 确定，可恢复写入之间的中断。重启及重复扫描不重复登记。
 已登记批次只检查元数据/文件属性，不反复哈希或解码全部视频；该机制不是对抗恶意
 修改的存储完整性保证，源挂载仍应由提供方保证不可变。
-
-## 压缩格式
-
-交付 Parquet 可使用 ZSTD 或 SNAPPY。Viewer 内置纯 JavaScript 的 ZSTD 解压器
-（fzstd，MIT），不需要服务端额外进程；元数据或数据分片解码失败时会显示具体
-错误，而不会伪装成文件不存在。
 
 ## 管理入口
 

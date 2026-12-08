@@ -6,6 +6,7 @@ import os
 import subprocess
 import sys
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 from fastapi.testclient import TestClient
@@ -23,7 +24,9 @@ from pipeline.server.stationary_trim import (
     resolve_policy,
     summarize,
 )
-from pipeline.shared.core import DomainError, digest
+from pipeline.server.user_sessions import UserSession
+from pipeline.shared.core import DomainError, digest, now
+from pipeline.shared.identity import Principal
 
 SCENARIO = Path(__file__).parent / "fixtures/trim_scenario.py"
 
@@ -85,6 +88,303 @@ def seed(app, jid="source", *, path=None, **updates):
     }
     app.state.ingest.store.put("job", jid, job)
     return job, path
+
+
+def test_manual_trim_persists_submitting_user_and_redacts_handle(
+    settings_factory, monkeypatch
+):
+    settings = settings_factory("server", letools_bin=sys.executable)
+    app = create_app(settings, background=False)
+    seed(app)
+    captured = []
+
+    monkeypatch.setattr(
+        app.state.runner,
+        "require_principal_path_access",
+        lambda principal, path, writable: captured.append(
+            (principal.username, path, writable)
+        ),
+    )
+    principal = Principal(
+        username="alice",
+        uid=1001,
+        login_node="cluster-login.example",
+        execution_id="execution-a",
+        auth_method="h800-ssh",
+    )
+    job = app.state.trims.enqueue_manual(
+        "source",
+        0,
+        [[1, 2]],
+        principal=principal,
+    )
+    stored = app.state.runner.store.get("job", job["id"])
+
+    assert captured[0][0] == "alice"
+    assert str(captured[0][1]) == stored["source_path"]
+    assert captured[0][2] is True
+    assert stored["owner_user_id"] == "alice"
+    assert stored["owner_uid"] == 1001
+    assert stored["submitted_as"] == "alice"
+    assert stored["slurm_user"] == "alice"
+    assert stored["slurm_execution_id"] == "execution-a"
+    assert stored["submission_auth"] == "h800-ssh"
+
+
+def test_manual_trim_permission_denial_does_not_enqueue(
+    settings_factory, monkeypatch
+):
+    settings = settings_factory(
+        "server",
+        letools_bin=sys.executable,
+        user_sessions={
+            "enabled": True,
+            "login_nodes": ["cluster-login.example"],
+        },
+    )
+    app = create_app(settings, background=False)
+    seed(app)
+    principal = Principal(
+        username="alice",
+        uid=1001,
+        login_node="cluster-login.example",
+        execution_id="execution-a",
+        auth_method="h800-ssh",
+    )
+    session = SimpleNamespace(username="alice", uid=1001)
+    calls = []
+
+    monkeypatch.setattr(
+        app.state.user_sessions,
+        "session_for_execution",
+        lambda execution_id: session,
+    )
+
+    def run(active, argv, **kwargs):
+        assert active is session
+        calls.append(argv)
+        writable_probe = argv[:2] == ["/usr/bin/test", "-w"]
+        return SimpleNamespace(returncode=1 if writable_probe else 0)
+
+    monkeypatch.setattr(app.state.user_sessions, "run", run)
+    with pytest.raises(DomainError, match="无权访问") as denied:
+        app.state.trims.enqueue_manual(
+            "source",
+            0,
+            [[1, 2]],
+            principal=principal,
+        )
+
+    assert denied.value.code == 403
+    assert calls[-1][:2] == ["/usr/bin/test", "-w"]
+    assert not any(
+        row.get("operation") == "manual_trim"
+        for row in app.state.runner.store.all("job")
+    )
+
+
+def test_personal_manual_trim_sanitizes_remote_worker_diagnostics(
+    settings_factory, tmp_path, monkeypatch
+):
+    settings = settings_factory(
+        "server",
+        letools_bin=sys.executable,
+        user_sessions={
+            "enabled": True,
+            "login_nodes": ["cluster-login.example"],
+        },
+    )
+    app = create_app(settings, background=False)
+    seed(app)
+    session = UserSession(
+        session_id="opaque-cookie",
+        execution_id="execution-a",
+        username="alice",
+        uid=1001,
+        login_node="cluster-login.example",
+        control_path=tmp_path / "private-control.sock",
+        expires_at=now() + 3600,
+    )
+    with app.state.user_sessions._lock:
+        app.state.user_sessions._by_token[session.session_id] = session
+        app.state.user_sessions._by_execution[session.execution_id] = session
+    principal = session.principal()
+    control_path = "/tmp/bodypipeline-501/ssh/alice-secret.sock"
+    session_token = "SSH_SESSION_TOKEN_8f93c"
+    diagnostic = (
+        f"ssh: ControlPath={control_path} session={session_token} "
+        "connection failed"
+    )
+    monkeypatch.setattr(
+        app.state.runner,
+        "require_principal_path_access",
+        lambda *_args, **_kwargs: None,
+    )
+    job = app.state.trims.enqueue_manual(
+        "source",
+        0,
+        [[1, 2]],
+        principal=principal,
+        in_place=False,
+    )
+
+    def popen(_session, _argv, **kwargs):
+        kwargs["stderr"].write(diagnostic.encode())
+        kwargs["stderr"].flush()
+        return SimpleNamespace(poll=lambda: 1, returncode=1)
+
+    def run(_session, _argv, **_kwargs):
+        return SimpleNamespace(returncode=0, stdout="", stderr="")
+
+    monkeypatch.setattr(app.state.user_sessions, "popen", popen)
+    monkeypatch.setattr(app.state.user_sessions, "run", run)
+
+    assert app.state.runner.tick() is True
+
+    stored = app.state.runner.store.get("job", job["id"])
+    error_log = Path(stored["work_path"]) / "trim.stderr.log"
+    with TestClient(app, headers=admin(settings)) as client:
+        public = client.get(f"/api/jobs/{job['id']}")
+
+    assert stored["state"] == "FAILED"
+    assert "手动裁剪失败" in stored["error"]
+    assert error_log.is_file()
+    for text in (stored["error"], error_log.read_text(), public.text):
+        assert control_path not in text
+        assert session_token not in text
+        assert "execution-a" not in text
+
+
+def test_manual_trim_dedup_is_per_submitter(settings_factory, monkeypatch):
+    settings = settings_factory("server", letools_bin=sys.executable)
+    app = create_app(settings, background=False)
+    seed(app)
+    monkeypatch.setattr(
+        app.state.runner,
+        "require_principal_path_access",
+        lambda principal, path, writable: None,
+    )
+    alice = Principal(
+        username="alice",
+        uid=1001,
+        login_node="cluster-login.example",
+        execution_id="execution-a",
+        auth_method="h800-ssh",
+    )
+    bob = Principal(
+        username="bob",
+        uid=1002,
+        login_node="cluster-login.example",
+        execution_id="execution-b",
+        auth_method="h800-ssh",
+    )
+
+    first = app.state.trims.enqueue_manual(
+        "source", 0, [[1, 2]], principal=alice
+    )
+    same = app.state.trims.enqueue_manual(
+        "source", 0, [[1, 2]], principal=alice
+    )
+    other = app.state.trims.enqueue_manual(
+        "source", 0, [[1, 2]], principal=bob
+    )
+    service = app.state.trims.enqueue_manual(
+        "source",
+        0,
+        [[1, 2]],
+        principal=Principal(
+            username="admin-a",
+            auth_method="service-token",
+            is_admin=True,
+        ),
+    )
+    same_service = app.state.trims.enqueue_manual(
+        "source",
+        0,
+        [[1, 2]],
+        principal=Principal(
+            username="admin-b",
+            auth_method="service-token",
+            is_admin=True,
+        ),
+    )
+
+    assert same["id"] == first["id"]
+    assert other["id"] != first["id"]
+    assert same_service["id"] == service["id"]
+    assert service["submitted_as"] == "service-account"
+
+
+@pytest.mark.parametrize(
+    ("identity_enabled", "submitted_as", "execution_id"),
+    [
+        (True, "alice", "execution-a"),
+        (False, "service-account", None),
+    ],
+)
+@pytest.mark.parametrize(
+    "path",
+    [
+        "/api/jobs/source/manual-trims",
+        "/api/manual-trims/source",
+    ],
+)
+def test_manual_trim_routes_respect_identity_gate(
+    settings_factory,
+    monkeypatch,
+    path,
+    identity_enabled,
+    submitted_as,
+    execution_id,
+):
+    settings = settings_factory(
+        "server",
+        letools_bin=sys.executable,
+        viewer_gateway={"embedded": True},
+        viewer_execution_identity={"enabled": identity_enabled},
+        viewer_origin="http://testserver",
+        user_sessions={
+            "enabled": True,
+            "login_nodes": ["cluster-login.example"],
+        },
+    )
+    app = create_app(settings, background=False)
+    _, source_path = seed(app)
+    app.state.viewer.registry.register("source", source_path)
+    principal = Principal(
+        username="alice",
+        uid=1001,
+        login_node="cluster-login.example",
+        execution_id="execution-a",
+        auth_method="h800-ssh",
+    )
+    monkeypatch.setattr(
+        app.state.user_sessions,
+        "principal",
+        lambda cookie: principal
+        if cookie == "opaque-user-cookie"
+        else None,
+    )
+    monkeypatch.setattr(
+        app.state.runner,
+        "require_principal_path_access",
+        lambda principal, path, writable: None,
+    )
+
+    with TestClient(app) as client:
+        client.cookies.set("pipeline_server", "opaque-user-cookie")
+        response = client.post(
+            path,
+            headers={"Origin": "http://testserver"},
+            json={"episode_index": 0, "remove_ranges": [[1, 2]]},
+        )
+
+    assert response.status_code == 202, response.text
+    body = response.json()
+    stored = app.state.runner.store.get("job", body["id"])
+    assert body["submitted_as"] == submitted_as
+    assert "slurm_execution_id" not in body
+    assert stored["slurm_execution_id"] == execution_id
 
 
 def completed_preview(app, preview_id, episodes=None):
@@ -329,6 +629,206 @@ def test_detect_dataset_adds_episode_index_and_summary():
 
 
 # ---------------------------------------------------------------------------- api
+def test_embedded_server_owns_gateway_only_apis(settings_factory, monkeypatch):
+    settings = settings_factory(
+        "server",
+        letools_bin=sys.executable,
+        viewer_gateway={"embedded": True},
+        viewer_origin="http://testserver",
+        server_url="http://127.0.0.1:1",
+    )
+    app = create_app(settings, background=False)
+    seed(app)
+    source_path = app.state.runner.settings.root / "work/source/dataset"
+    app.state.viewer.registry.register("source", source_path)
+    headers = {"Authorization": "Bearer " + settings.token}
+
+    monkeypatch.setattr(
+        app.state.viewer_transport.scores,
+        "start",
+        lambda preview, *, principal: {"state": "QUEUED"},
+    )
+    with TestClient(app, headers=headers) as client:
+        score_status = client.get("/api/episode-scores/source")
+        assert score_status.json() == {"state": "NONE"}
+        score = client.post("/api/episode-scores/source")
+        assert score.status_code == 202
+        assert score.json() == {"state": "QUEUED"}
+        recycle = client.get("/api/recycle/source")
+        assert recycle.status_code == 200
+        trim = client.post(
+            "/api/manual-trims/source",
+            json={"episode_index": 0, "remove_ranges": [[1, 2]]},
+        )
+        assert trim.status_code == 202, trim.text
+        job = trim.json()
+        assert job["operation"] == "manual_trim"
+        assert job["submitted_as"] == "service-account"
+        assert "slurm_execution_id" not in job
+        assert job["manual_episode"] == 0
+        assert job["manual_removed_ranges"] == [[1, 2]]
+        assert job["run_doctor"] is False
+        assert job["in_place"] is True
+        status = client.get(f"/api/manual-trims/source/jobs/{job['id']}")
+        assert status.status_code == 200
+        assert status.json()["id"] == job["id"]
+        preview = client.post(f"/api/manual-trims/source/jobs/{job['id']}/preview")
+        assert preview.status_code == 409
+        invalid_action = client.post(
+            "/api/recycle/source/invalid",
+            json={"episodes": [1], "revision": 0},
+        )
+        assert invalid_action.status_code == 404
+        trashed = client.post(
+            "/api/recycle/source/trash",
+            json={"episodes": [1], "revision": 0},
+        )
+        assert trashed.status_code == 200
+        assert [row["episode"] for row in trashed.json()["entries"]] == [1]
+
+    for response in (
+        score_status,
+        score,
+        recycle,
+        trashed,
+        trim,
+        status,
+        preview,
+    ):
+        assert response.headers["cache-control"] == "no-store"
+
+
+@pytest.mark.parametrize(
+    ("method", "path", "body"),
+    [
+        ("GET", "/api/episode-scores/missing", None),
+        ("POST", "/api/episode-scores/missing", None),
+        ("GET", "/api/recycle/missing", None),
+        (
+            "POST",
+            "/api/recycle/missing/trash",
+            {"episodes": [0], "revision": 0},
+        ),
+        (
+            "POST",
+            "/api/manual-trims/missing",
+            {"episode_index": 0, "remove_ranges": [[1, 2]]},
+        ),
+        ("GET", "/api/manual-trims/missing/jobs/job-id", None),
+        ("POST", "/api/manual-trims/missing/jobs/job-id/preview", None),
+    ],
+)
+def test_embedded_apis_require_registered_preview(settings_factory, method, path, body):
+    settings = settings_factory(
+        "server",
+        letools_bin=sys.executable,
+        viewer_gateway={"embedded": True},
+    )
+    app = create_app(settings, background=False)
+    headers = {"Authorization": "Bearer " + settings.token}
+    with TestClient(app, headers=headers) as client:
+        response = client.request(method, path, json=body)
+    assert response.status_code == 404
+
+
+def test_embedded_manual_trim_jobs_require_matching_preview(
+    settings_factory, monkeypatch
+):
+    settings = settings_factory(
+        "server",
+        letools_bin=sys.executable,
+        viewer_gateway={"embedded": True},
+    )
+    app = create_app(settings, background=False)
+    _, source_path = seed(app)
+    seed(app, "other")
+    app.state.viewer.registry.register("source", source_path)
+    store = app.state.ingest.store
+    store.put(
+        "job",
+        "manual-ok",
+        {
+            "id": "manual-ok",
+            "key": "manual-ok",
+            "state": "QUEUED",
+            "operation": "manual_trim",
+            "source_job_id": "source",
+            "created_at": 1,
+        },
+    )
+    store.put(
+        "job",
+        "manual-foreign",
+        {
+            "id": "manual-foreign",
+            "key": "manual-foreign",
+            "state": "QUEUED",
+            "operation": "manual_trim",
+            "source_job_id": "other",
+            "created_at": 1,
+        },
+    )
+    store.put(
+        "job",
+        "ordinary",
+        {
+            "id": "ordinary",
+            "key": "ordinary",
+            "state": "QUEUED",
+            "created_at": 1,
+        },
+    )
+    monkeypatch.setattr(
+        app.state.viewer,
+        "open",
+        lambda job: {"url": f"/bp/{job['id']}/episode_0"},
+    )
+    headers = {"Authorization": "Bearer " + settings.token}
+
+    with TestClient(app, headers=headers) as client:
+        assert client.get("/api/manual-trims/source/jobs/manual-ok").status_code == 200
+        for job_id in ("bad.id", "missing-job", "manual-foreign", "ordinary"):
+            assert (
+                client.get(f"/api/manual-trims/source/jobs/{job_id}").status_code == 404
+            )
+        assert (
+            client.post("/api/manual-trims/source/jobs/manual-ok/preview").status_code
+            == 409
+        )
+        row = store.get("job", "manual-ok")
+        row["state"] = "COMPLETED"
+        store.put("job", "manual-ok", row)
+        opened = client.post("/api/manual-trims/source/jobs/manual-ok/preview")
+        assert opened.status_code == 200
+        assert opened.json() == {"url": "/bp/manual-ok/episode_0"}
+
+
+def test_embedded_gateway_apis_stay_absent_when_disabled(settings_factory):
+    settings = settings_factory("server", letools_bin=sys.executable)
+    app = create_app(settings, background=False)
+    headers = {"Authorization": "Bearer " + settings.token}
+    requests = [
+        ("GET", "/api/episode-scores/source", None),
+        ("POST", "/api/episode-scores/source", None),
+        ("GET", "/api/recycle/source", None),
+        (
+            "POST",
+            "/api/recycle/source/trash",
+            {"episodes": [0], "revision": 0},
+        ),
+        (
+            "POST",
+            "/api/manual-trims/source",
+            {"episode_index": 0, "remove_ranges": [[1, 2]]},
+        ),
+        ("GET", "/api/manual-trims/source/jobs/job-id", None),
+        ("POST", "/api/manual-trims/source/jobs/job-id/preview", None),
+    ]
+    with TestClient(app, headers=headers) as client:
+        for method, path, body in requests:
+            assert client.request(method, path, json=body).status_code == 404
+
+
 def test_trim_api_auth_candidates_policy_and_preview_dedup(settings_factory):
     settings = settings_factory("server", letools_bin=sys.executable)
     app = create_app(settings, background=False)
@@ -1015,3 +1515,4 @@ def test_real_conversion_removes_mid_recording_static_intervals(
     assert len(lineage["episodes"]) == 1
     # The raw capture is only read, never mutated by the in-conversion trim.
     assert all((raw / entry["path"]).is_file() for entry in manifest["files"])
+

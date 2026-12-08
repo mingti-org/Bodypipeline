@@ -3,57 +3,94 @@
   <head>
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width,initial-scale=1" />
-    <title>BodyPipeline · 具身数据工作台</title>
-    <script src="/assets/theme.js"></script>
-    <link rel="stylesheet" href="/assets/style.css" />
+    <title>imply · 具身数据工作台</title>
+    <link rel="icon" type="image/png" href="/assets/bodypipeline-icon.png" />
+    <script src="/assets/theme.js?v=workbench-5c42b74c33d5"></script>
+    <link rel="stylesheet" href="/assets/style.css?v=rollout-result-filter-1" />
     <script src="/assets/clipboard.js" defer></script>
-    <link rel="stylesheet" href="/assets/theme.css" />
+    <link rel="stylesheet" href="/assets/theme.css?v=results-layout-20261202" />
     <script src="/assets/client-replay.js" defer></script>
-    <script src="/assets/capture-service.js" defer></script>
-    <script src="/assets/capture-telemetry.js" defer></script>
-    <script src="/assets/preview-stream.js" defer></script>
-    <script src="/assets/app.js" defer></script>
+    <script src="/assets/dataset-label.js" defer></script>
+    <script src="/assets/app.js?v=results-layout-20261202" defer></script>
     <script src="/assets/annotations.js" defer></script>
   </head>
   <body>
     <div id="login-view" class="login-shell">
-      <section class="login-card">
-        <div class="brand">
-          <span class="brand-icon">B</span> BodyPipeline
-          <span class="muted">/ DATA WORKSPACE</span>
+      <aside class="login-story" aria-label="imply 具身数据工作台">
+        <div class="login-brand"><img src="/assets/bodypipeline-mark.png" alt="imply" /><span>具身数据工作台</span></div>
+        <div class="login-story-body">
+          <p class="login-kicker">A WORKSPACE FOR ROBOT DATA</p>
+          <h1>从一次示教，<br /><span>到可追溯的数据。</span></h1>
+          <div class="login-art"><img src="/assets/bodypipeline-login-bg.svg?v=bluewhite-a63d3c28b9d2" alt="" width="1536" height="1024" fetchpriority="high" /></div>
         </div>
-        <p class="eyebrow">LOCAL FIRST · ROBOT READY</p>
-        <h1>从一次示教，<br />到可追溯的数据。</h1>
-        <p class="muted">
-          连接采集工作台或中心数据服务。默认不启动任何机器人设备。
-        </p>
-        <form id="login-form">
-          <label for="token">服务访问密钥</label
-          ><input
+        <div class="login-story-footer"><span>IMPLY / BODYPIPELINE</span><span>采集 · 转换 · 质检</span></div>
+      </aside>
+      <section class="login-access" aria-labelledby="login-title">
+        <div class="login-access-top">WORKSPACE / SIGN IN</div>
+        <div class="login-card">
+          <p class="login-kicker">欢迎回来</p>
+          <h2 id="login-title">进入你的工作台</h2>
+          <p class="login-description">使用 H800 账号继续。</p>
+          <form id="login-form">
+          <div id="h800-login-fields" hidden>
+            <label for="username">H800 用户名</label>
+            <input
+              id="username"
+              type="text"
+              autocomplete="username"
+              autocapitalize="none"
+              spellcheck="false"
+              placeholder="输入 H800 用户名"
+            />
+            <label for="login-password">H800 密码</label>
+            <input
+              id="login-password"
+              type="password"
+              autocomplete="current-password"
+              placeholder="输入 H800 登录密码"
+            />
+            <p class="login-node-label" id="login-node-label">登录节点</p>
+            <input id="login-node" type="hidden" />
+            <div
+              id="login-node-grid"
+              class="login-node-grid"
+              role="radiogroup"
+              aria-labelledby="login-node-label"
+            ></div>
+          </div>
+          <div id="token-login-fields">
+            <label for="token">服务访问密钥</label>
+            <input
             id="token"
             type="password"
             required
             autocomplete="off"
             placeholder="输入管理员配置的访问密钥"
-          /><button class="primary" type="submit">
-            进入工作台 <span>→</span>
+          />
+          </div>
+          <p id="login-caps-lock" role="status" hidden>大写锁定已开启</p>
+          <button class="primary" type="submit">
+            <span class="login-submit-label">进入工作台</span><span aria-hidden="true">→</span>
           </button>
         </form>
-        <p id="login-error" role="alert"></p>
+          <p id="login-error" role="alert" aria-live="polite"></p>
+          <p class="login-help">账号开通或密码重置，请联系管理员。</p>
+        </div>
+        <div class="login-access-footer">从此处，继续你的数据工作。</div>
       </section>
     </div>
     <div id="app-view" hidden>
       <header class="topbar">
         <div class="topbar-left">
           <button id="menu-toggle" class="icon-button mobile-only" type="button" aria-label="打开导航" aria-controls="sidebar" aria-expanded="false"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 6h16M4 12h16M4 18h16"/></svg></button>
-          <a class="brand" href="/" aria-label="BodyPipeline 首页"><span class="brand-icon">B</span> BodyPipeline</a>
+          <a class="brand" href="/" aria-label="imply 首页"><img class="brand-icon" src="/assets/bodypipeline-mark.png" alt="" /> imply</a>
           <span class="product-label">具身数据工作台</span>
         </div>
-        <div class="header-right"><button type="button" class="theme-toggle" data-theme-toggle aria-label="切换深夜与浅色模式"><span class="theme-label-light">浅色模式</span><span class="theme-label-dark">深夜模式</span></button><span id="mode-badge" class="badge"></span><button id="logout" class="text-button">退出登录</button></div>
+        <div class="header-right"><button type="button" class="theme-toggle" data-theme-toggle aria-label="切换深夜与浅色模式"><span class="theme-label-light">浅色模式</span><span class="theme-label-dark">深夜模式</span></button><span id="account-badge" class="badge" hidden></span><span id="mode-badge" class="badge"></span><button id="logout" class="text-button">退出登录</button></div>
       </header>
       <button id="sidebar-overlay" class="sidebar-overlay" type="button" aria-label="关闭导航" tabindex="-1" hidden></button>
       <aside class="sidebar" id="sidebar" aria-label="工作台导航">
-        <div class="sidebar-heading"><span class="workspace-mark"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="m12 3 9 5-9 5-9-5 9-5ZM3 12l9 5 9-5M3 16l9 5 9-5"/></svg></span><div><strong>数据工作区</strong><span>BodyPipeline</span></div><button id="menu-close" class="icon-button mobile-only" type="button" aria-label="关闭导航">×</button></div>
+        <div class="sidebar-heading"><span class="workspace-mark"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="m12 3 9 5-9 5-9-5 9-5ZM3 12l9 5 9-5M3 16l9 5 9-5"/></svg></span><div><strong>数据工作区</strong><span>imply</span></div><button id="menu-close" class="icon-button mobile-only" type="button" aria-label="关闭导航">×</button></div>
         <p class="nav-section-label">工作台</p>
         <nav aria-label="采集导航" id="client-nav">
           <button class="nav-item active" id="nav-main" data-client-tab="capture" type="button" aria-pressed="true"><svg viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="5" width="13" height="14" rx="2"/><path d="m16 10 5-3v10l-5-3"/></svg><span id="nav-label">采集工作台</span></button>
@@ -65,8 +102,9 @@
           <button class="nav-item" type="button" data-server-tab="results" aria-pressed="false"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3 4 6v6c0 5 8 9 8 9s8-4 8-9V6l-8-3Z"/><path d="m8 12 3 3 5-6"/></svg><span>预览与质检</span><span class="nav-count" id="nav-result-count">0</span></button>
           <button class="nav-item" type="button" data-server-tab="merge" aria-pressed="false"><svg viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="4" width="18" height="16" rx="2"/><path d="M3 9h18M8 13h8M8 16h5"/></svg><span>数据集管理</span><span class="nav-count" id="nav-merge-count">0</span></button>
           <button class="nav-item" type="button" data-server-tab="annotations" aria-pressed="false"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 5h16M4 12h10M4 19h7"/><path d="m15 16 2 2 4-4"/></svg><span>自动标注</span><span class="nav-count" id="nav-annotation-count">0</span></button>
+          <a class="nav-item" href="#results">标注工作区（在数据预览中）</a>
         </nav>
-        <div class="sidebar-bottom"><strong><span class="dot"></span> 文件目录存储</strong><p>原始数据保留<br />转换与质检记录可追溯</p><span class="version">BodyPipeline / 0.1</span></div>
+        <div class="sidebar-bottom"><strong><span class="dot"></span> 文件目录存储</strong><p>原始数据保留<br />转换与质检记录可追溯</p><span class="version">imply / 0.1</span></div>
       </aside>
       <div class="workspace" id="workspace">
         <div class="breadcrumb"><span id="workspace-label">机器人采集</span><span aria-hidden="true">/</span><strong id="current-page">采集工作台</strong></div>
@@ -81,8 +119,8 @@
             </div>
             <div class="online" id="health-label">检查服务状态…</div>
           </div>
-          <div id="notice" role="status" hidden></div>
-          <section id="client-view" class="sonic-workbench" hidden>
+          <div class="notice-shell"><div id="notice" role="status" hidden></div><button id="dismiss-notice" class="text-button" type="button" aria-label="关闭提示">×</button></div>
+          <section id="client-view" hidden>
             <div class="warning" id="mock-warning">
               模拟模式：相机与关节数据由程序生成，不连接真实机器人。
             </div>
@@ -95,7 +133,6 @@
                   <div class="preview-controls"><label for="preview-quality" class="sr-only">预览画质</label><select id="preview-quality"><option value="low">省流预览 · 320px</option><option value="full">清晰预览 · 640px</option></select><button id="preview-toggle" class="secondary" type="button">暂停预览</button></div>
                 </div>
                 <p id="preview-note" class="panel-note small muted">预览独立于原始录制；弱网时可暂停</p>
-                <div id="sonic-sources" class="sonic-source-grid" aria-label="数据源状态"></div>
                 <div id="camera-grid" class="camera-grid"></div>
                 <div class="telemetry">
                   <div>
@@ -121,18 +158,6 @@
                   <input id="dataset-name" list="dataset-names" required maxlength="2000" autocomplete="off" placeholder="选择已有数据集，或输入新任务名称" />
                   <datalist id="dataset-names"></datalist>
                   <p id="capture-dataset-summary" class="small muted">同名任务的采集会持续加入同一数据集；训练 instruction 在 Server 转换时填写。</p>
-                  <div id="managed-capture-fields" hidden>
-                    <label for="capture-instruction">任务描述</label>
-                    <textarea id="capture-instruction" rows="3" autocomplete="off"></textarea>
-                    <div id="managed-capture-options" class="capture-options"></div>
-                    <div class="action-row">
-                      <button id="prepare-capture-service" class="secondary" type="button">启动基础服务</button>
-                      <button id="apply-capture-options" class="secondary" type="button">应用采集配置</button>
-                    </div>
-                    <p id="managed-service-status" class="small" role="status"></p>
-                    <div id="managed-source-status" class="action-row" aria-label="数据源状态"></div>
-                    <div id="managed-episode-actions" class="action-row"></div>
-                  </div>
                   <label for="local-root">本地存储 · 机器人文件系统</label
                   ><select id="local-root"></select>
                   <div class="path-hint" id="local-path"></div>
@@ -152,37 +177,12 @@
                   <button class="primary" id="start-button" type="submit">
                     ● 采集下一个 episode
                   </button>
-                  <p class="small muted" id="capture-safety-note">
+                  <p class="small muted">
                     采集服务不会启动机械臂。停止录制 ≠ 机器人急停。
                   </p>
                 </form>
                 <div id="session-actions"></div>
-                <div id="external-batch-actions" hidden></div>
-                <p id="background-transfer-status" class="small muted"></p>
               </section>
-            <section id="sonic-signal-panel" class="panel sonic-signal-panel" hidden>
-              <div class="panel-heading">
-                <div>
-                  <h2>实时曲线</h2>
-                  <p id="capture-telemetry-summary" class="panel-note small muted">
-                    正在读取机器人数值信号…
-                  </p>
-                </div>
-                <span class="step">LIVE TELEMETRY</span>
-              </div>
-              <div class="sonic-signal-toolbar">
-                <label for="sonic-signal-search" class="sr-only">搜索遥测信号</label>
-                <input id="sonic-signal-search" placeholder="搜索 body_q、action、smpl、planner…" autocomplete="off" />
-                <button id="sonic-signal-clear" class="secondary" type="button">清空选择</button>
-              </div>
-              <div id="sonic-signal-list" class="sonic-signal-list" aria-label="遥测信号">
-                <span class="muted">等待数值信号…</span>
-              </div>
-              <div class="sonic-chart-wrap">
-                <canvas id="sonic-signal-chart" aria-label="机器人实时信号曲线"></canvas>
-              </div>
-              <p class="small muted">最多 16 条曲线；横轴为配置的历史窗口，纵轴自动缩放。曲线区域只读。</p>
-            </section>
             </div>
             <section class="panel">
               <div class="panel-heading"><h2>我的数据集</h2><span class="muted small">同一任务持续追加 episodes</span></div>
@@ -251,22 +251,22 @@
                 </section>
               </div>
             </div>
-          <section id="server-view" hidden>
+          <section id="server-view" class="server-shell" hidden>
             <div class="warning" id="demo-warning" hidden>
               演示模式只影响原始采集转换；已有 LeRobot 版本转换与数据集合并仍执行真实处理。
             </div>
-            <section class="panel robot-scope" data-server-overview aria-label="选择机器人类型">
-              <div>
-                <label for="server-robot-type">先选择机器人类型 <span class="required">*</span></label>
+<section class="panel server-scope-bar" data-server-overview aria-label="选择机器人类型">
+              <div class="server-scope-picker">
+                <label for="server-robot-type">数据范围 <span class="required">*</span></label>
                 <select id="server-robot-type"><option value="">请选择机器人类型</option></select>
               </div>
-              <p class="small muted" id="robot-scope-hint">选择后，再选择该类型下的数据集。原始数据、转换任务和预览结果会一起筛选。</p>
+              <p class="small muted" id="robot-scope-hint">选择机器人类型后，数据集、任务和结果会同步筛选。</p>
+              <div class="server-scope-metrics" aria-label="当前数据概览">
+                <div><span>原始采集</span><strong id="metric-uploads">0</strong></div>
+                <div><span>转换任务</span><strong id="metric-jobs">0</strong></div>
+                <div><span>可预览结果</span><strong id="metric-completed">0</strong></div>
+              </div>
             </section>
-            <div class="metrics" data-server-overview>
-              <div class="metric"><span>已接收采集</span><strong id="metric-uploads">0</strong><small>完整校验的原始文件</small></div>
-              <div class="metric"><span>转换任务</span><strong id="metric-jobs">0</strong><small>独立输出 · 可追溯处理</small></div>
-              <div class="metric"><span>可预览结果</span><strong id="metric-completed">0</strong><small>已完成转换的数据集</small></div>
-            </div>
             <section class="panel" data-server-panel="uploads" hidden>
               <div class="panel-heading"><h2>导入历史数据</h2><span class="step">IMPORT IN PLACE</span></div>
               <form id="import-form" class="import-form">
@@ -306,28 +306,57 @@
                 <tbody id="upload-list"></tbody>
               </table></div>
             </section>
-            <div data-server-panel="convert">
-              <section class="panel">
-                <div class="panel-heading"><h2>创建数据转换任务</h2><span class="step">CONVERT TO LEROBOT</span></div>
-                <form id="conversion-form" class="conversion-form">
-                  <div class="conversion-grid">
+            <div class="server-convert-workspace" data-server-panel="convert" data-server-workspace="convert">
+<section class="panel server-source-panel">
+                <div class="panel-heading">
+                  <h2><span class="workflow-number" aria-hidden="true">01</span>原始数据集</h2>
+                  <span class="server-panel-count" id="server-dataset-count">0</span>
+                </div>
+                <div class="server-source-body">
+                  <label for="conversion-upload">选择要转换的数据集 <span class="required">*</span></label>
+                  <select id="conversion-upload" class="server-dataset-select" required disabled><option value="">请先选择机器人类型</option></select>
+                  <div id="conversion-dataset-list" class="server-dataset-list" role="listbox" aria-label="原始数据集"></div>
+                  <div id="conversion-source" class="source-summary small muted">选择数据集后，可批量转换其中已完整上传的 episodes。</div>
+                </div>
+                <div class="server-source-foot">
+                  <span><span class="dot"></span>当前范围</span>
+                  <span>按已接收 episodes</span>
+                </div>
+              </section>
+<section class="panel server-config-panel">
+                <div class="panel-heading">
+                  <h2><span class="workflow-number" aria-hidden="true">02</span>转换配置</h2>
+                  <span class="step">CONVERT TO LEROBOT</span>
+                </div>
+                <form id="conversion-form" class="conversion-form server-conversion-form">
+                  <div class="server-form-grid">
                     <div>
-                      <label for="conversion-upload">选择原始数据集 <span class="required">*</span></label>
-                      <select id="conversion-upload" required disabled><option value="">请先选择机器人类型</option></select>
-                      <div id="conversion-source" class="source-summary small muted">选择数据集后，可批量转换其中已完整上传的 episodes。</div>
+                      <label for="conversion-format">目标格式 <span class="required">*</span></label>
+                      <select id="conversion-format" required></select>
+                      <p class="small muted">同一份原始采集可以转换为不同版本。</p>
                     </div>
                     <div>
-                      <label for="conversion-format">目标数据格式 <span class="required">*</span></label>
-                      <select id="conversion-format" required></select>
-                      <p class="small muted">目标格式写入任务记录；同一原始采集可分别转换为不同版本。</p>
+                      <label for="conversion-invalid-policy">不合格采集</label>
+                      <select id="conversion-invalid-policy">
+                        <option value="fail">全部通过才转换</option>
+                        <option value="skip">跳过不合格采集，转换合格部分</option>
+                      </select>
+                      <p class="small muted">被跳过的采集会保留原始数据和处理原因。</p>
                     </div>
                   </div>
                   <label for="conversion-instruction">训练 instruction <span class="required">*</span></label>
                   <textarea id="conversion-instruction" required maxlength="2000" rows="3" placeholder="例如：Pick up the red block and place it in the tray."></textarea>
                   <p class="small muted">所选 episodes 统一使用此 instruction；原始采集信息保留。修改 instruction 或追加采集后，可生成新的转换版本。</p>
                   <div class="episode-picker" id="episode-picker" hidden>
-                    <div class="episode-toolbar"><label class="check-label"><input id="episode-all" type="checkbox" />全选已接收采集</label><span id="episode-selection-count" class="small muted"></span></div>
-                    <div class="table-scroll"><table><thead><tr><th>选择</th><th>采集 / 设备</th><th>数据规模</th><th>状态</th></tr></thead><tbody id="episode-list"></tbody></table></div>
+                    <fieldset id="conversion-rollout-results" class="episode-result-filter" hidden>
+                      <legend>结果标签</legend>
+                      <label class="check-label"><input type="checkbox" value="success" checked />成功</label>
+                      <label class="check-label"><input type="checkbox" value="failed" checked />失败</label>
+                      <label class="check-label"><input type="checkbox" value="aborted" checked />中止</label>
+                      <label class="check-label"><input type="checkbox" value="unknown" checked />未标注</label>
+                    </fieldset>
+                    <div class="episode-toolbar"><label class="check-label"><input id="episode-all" type="checkbox" /><span id="episode-all-label">全选已接收采集</span></label><span id="episode-selection-count" class="small muted" aria-live="polite"></span></div>
+                    <div class="table-scroll"><table><thead><tr><th>选择</th><th>采集 / 设备</th><th id="episode-result-column" hidden>结果标签</th><th>数据规模</th><th>状态</th></tr></thead><tbody id="episode-list"></tbody></table></div>
                   </div>
                   <div id="conversion-closure" hidden>
                     <label class="check-label" for="conversion-closure-enabled"><input id="conversion-closure-enabled" type="checkbox" />启用夹爪闭合度修正</label>
@@ -337,12 +366,6 @@
                       <p class="small muted">将识别出的稳定夹持阶段整段向闭合方向平移指定百分点，保留原有曲线形状和波动；接近全闭时按区间峰值自动缩小整段增量。百分比表示配置中的电机名义行程，不代表夹持力。</p>
                     </div>
                   </div>
-                  <label for="conversion-invalid-policy">不合格采集处理</label>
-                  <select id="conversion-invalid-policy">
-                    <option value="fail">全部通过才转换</option>
-                    <option value="skip">跳过不合格采集，转换合格部分</option>
-                  </select>
-                  <p class="small muted">跳过的采集保留原始数据和原因；全部不合格时任务失败。工具或系统错误仍会终止任务。</p>
                   <label class="check-label" for="conversion-doctor"><input id="conversion-doctor" type="checkbox" checked />转换后自动运行 LeRobot Doctor</label>
                   <p class="small muted">自动质检仅生成质量报告，不改变转换结果。取消勾选时仅转换与结构验证，之后仍可直接预览或单独质检。</p>
                   <label class="check-label" for="conversion-trim"><input id="conversion-trim" type="checkbox" />转换时自动删除首尾静止帧</label>
@@ -350,11 +373,34 @@
                   <label class="check-label" for="conversion-static"><input id="conversion-static" type="checkbox" />转换时自动删除全程静止帧</label>
                   <p class="small muted">逐帧检测录制中任何位置的静止画面（开头、中间停顿和结尾），同步裁剪所有相机视频，删除后把保留片段前后直接相连，仍是一个 Episode。静止帧立即删除，不要求持续达到最短时长，也不保留动作边界余量；识别结果不代表一定是推理等待。阈值来自机器人 Profile，整段静止的 Episode 保留并标记。与首尾裁剪不能同时开启，演示模式不可用。</p>
                   <div id="conversion-warning" class="warning" hidden></div>
-                  <div class="conversion-submit"><button id="conversion-submit" class="primary" type="submit" disabled>提交批量转换</button><span id="conversion-help" class="small muted">请选择数据集并填写 instruction。</span></div>
+                  <div class="conversion-submit server-conversion-submit"><button id="conversion-submit" class="primary" type="submit" disabled>提交批量转换</button><span id="conversion-help" class="small muted">请选择数据集并填写 instruction。</span></div>
                 </form>
               </section>
-              <section class="panel">
-                <div class="panel-heading"><h2>已有 LeRobot 版本转换</h2><span class="step">VERSION ROUND-TRIP</span></div>
+<aside class="server-operations-rail" aria-label="任务与运行状态">
+                <section class="panel server-queue-panel">
+                  <div class="panel-heading">
+                    <h2><span class="workflow-number" aria-hidden="true">03</span>任务队列</h2>
+                    <span class="server-panel-count" id="server-queue-count">0</span>
+                  </div>
+                  <div class="table-scroll server-queue-scroll"><table class="server-queue-table">
+                  <thead><tr><th>任务 / 来源</th><th>目标格式</th><th>进度</th><th>状态</th><th>结果</th></tr></thead>
+                  <tbody id="job-list"></tbody>
+                </table></div>
+                </section>
+                <section class="panel server-health-panel">
+                  <div class="panel-heading"><h2>本页任务状态</h2><span class="step">LIVE STATUS</span></div>
+                  <div class="server-health-grid">
+                    <div><span>运行中</span><strong id="server-running-count">0</strong></div>
+                    <div><span>等待中</span><strong id="server-waiting-count">0</strong></div>
+                    <div><span>需处理</span><strong id="server-attention-count">0</strong></div>
+                  </div>
+                  <p id="server-health-note" class="small muted">选择机器人类型后查看当前范围的运行状态。</p>
+                </section>
+              </aside>
+<div class="server-advanced-tools"><div class="server-advanced-heading">
+                <div><h2>更多转换方式</h2><p class="small muted">将已有 LeRobot 数据集转换为所需版本。</p></div>
+              </div><details class="panel" id="version-conversion-section">
+                <summary class="panel-heading"><h2>已有 LeRobot 版本转换</h2><span class="step">VERSION ROUND-TRIP</span></summary>
                 <form id="version-conversion-form" class="conversion-form">
                   <div class="conversion-grid">
                     <div>
@@ -376,9 +422,9 @@
                   <div id="version-conversion-warning" class="warning" hidden></div>
                   <div class="conversion-submit"><button id="version-conversion-submit" class="primary" type="submit" disabled>创建版本转换任务</button><span id="version-conversion-help" class="small muted">请选择一个可用的 LeRobot 数据集。</span></div>
                 </form>
-              </section>
-              <section class="panel">
-                <div class="panel-heading"><h2>删除首尾静止帧（所有机器人通用）</h2><span class="step">TRIM IDLE BOUNDARIES · ALL ROBOTS</span></div>
+              </details>
+<details class="panel" id="trim-section" hidden>
+                <summary class="panel-heading"><h2>删除首尾静止帧（所有机器人通用）</h2><span class="step">TRIM IDLE BOUNDARIES · ALL ROBOTS</span></summary>
                 <p class="panel-note small muted">所有机器人通用的转换后处理选项：检测每个 Episode 起点与终点的静止画面，只删除首尾空闲帧并保留中间的停顿。来源数据集保持不变，输出是新的独立 LeRobot 数据集。运动阈值由机器人 Profile 提供，页面不按型号分支。</p>
                 <form id="trim-form" class="conversion-form">
                   <div class="conversion-grid">
@@ -433,25 +479,33 @@
                     <tbody id="trim-preview-episodes"></tbody>
                   </table></div>
                 </div>
-              </section>
-              <section class="panel">
-                <div class="panel-heading"><h2>转换任务与进度</h2><span class="step">PROCESSING QUEUE</span></div>
-                <div class="table-scroll"><table>
-                  <thead><tr><th>任务 / 来源</th><th>目标格式</th><th>进度</th><th>状态</th><th>结果</th></tr></thead>
-                  <tbody id="job-list"></tbody>
-                </table></div>
-              </section>
-            </div>
-            <div data-server-panel="results" hidden>
-              <section class="panel">
-                <div class="panel-heading"><h2>转换结果</h2><span class="step">PREVIEW & QUALITY</span></div>
-                <p class="panel-note small muted">转换结果保存在 Server 的 work/&lt;job_id&gt;/dataset，所有完成转换的数据集都可直接预览，以每行显示的完整路径为准。</p>
-                <div class="table-scroll"><table>
-                  <thead><tr><th>数据集 / 任务</th><th>格式</th><th>状态</th><th>数据保存路径</th><th>操作</th></tr></thead>
+              </details></div>
+</div>
+            <div data-server-panel="results" class="server-results-workspace" hidden>
+              <section class="panel results-list-panel">
+<div class="panel-heading results-heading">
+                  <div><h2>转换结果</h2><p class="small muted">预览数据、编辑介绍与检查质量</p></div>
+                  <label class="result-search-field" for="result-search"><span class="sr-only">搜索数据集</span><svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="10.5" cy="10.5" r="6.5"/><path d="m16 16 4 4"/></svg><input id="result-search" type="search" placeholder="数据集名称、任务 ID 或 instruction" autocomplete="off" /></label>
+                </div>
+<div class="table-scroll"><table>
+                  <thead><tr><th scope="col">数据集 / 任务</th><th scope="col">状态</th><th scope="col">保存位置</th><th scope="col">操作</th></tr></thead>
                   <tbody id="result-list"></tbody>
                 </table></div>
               </section>
-              <section class="panel viewer-panel">
+              <section class="panel" id="job-detail-panel" hidden>
+              <div class="panel-heading"><div class="detail-heading-copy"><span class="detail-eyebrow">数据集详情</span><h2 id="job-detail-title">任务详情</h2><p id="job-detail-meta" class="small muted"></p></div><button class="text-button" id="close-detail">关闭</button></div>
+              <form id="dataset-description-form" class="dataset-description-form" hidden>
+                <label for="dataset-description">数据集介绍</label>
+                <textarea id="dataset-description" rows="5" maxlength="10000" placeholder="填写采集场景、任务内容、数据特点或使用备注" aria-describedby="dataset-description-status"></textarea>
+                <div class="action-row">
+                  <button class="primary" id="dataset-description-save" type="submit" disabled>保存介绍</button>
+                  <button class="secondary" id="dataset-description-cancel" type="button" disabled>取消编辑</button>
+                  <span id="dataset-description-status" class="small muted" role="status" aria-live="polite"></span>
+                </div>
+              </form>
+              <div id="job-detail"></div>
+            </section>
+<section class="panel viewer-panel">
                 <div><h2>LeRobot Visualizer</h2><p class="muted small">只读预览 · Visualizer 常驻运行 · 可同时打开多个数据集</p></div>
                 <div id="viewer-status" aria-live="polite">未启动</div>
               </section>
@@ -464,14 +518,14 @@
                   <label>数据类型<select id="dataset-kind"><option value="">全部数据</option><option value="raw">原始数据</option><option value="result">LeRobot 数据集</option></select></label>
                   <label>搜索数据集<input id="dataset-search" type="search" placeholder="输入名称或 ID" /></label>
                 </div>
-                <div class="table-scroll"><table><thead><tr><th>数据集 / 类型</th><th>数据规模</th><th>实际删除范围</th><th>状态</th><th>操作</th></tr></thead><tbody id="dataset-list"></tbody></table></div>
+                <div class="table-scroll"><table><thead><tr><th>数据集 / 类型</th><th>数据规模</th><th>存储位置</th><th>状态</th><th>操作</th></tr></thead><tbody id="dataset-list"></tbody></table></div>
               </section>
               <section class="panel" id="dataset-deletion-panel" hidden>
                 <div class="panel-heading"><h2>删除记录</h2><span class="step">DELETION HISTORY</span></div>
                 <div class="table-scroll"><table><thead><tr><th>数据集</th><th>类型</th><th>状态</th><th>结果 / 操作</th></tr></thead><tbody id="dataset-deletion-list"></tbody></table></div>
               </section>
-              <section class="panel">
-                <div class="panel-heading"><h2>合并为新数据集</h2><span class="step">MERGE DATASETS</span></div>
+              <details class="panel" id="merge-section">
+                <summary class="panel-heading"><h2>合并为新数据集</h2><span class="step">MERGE DATASETS</span></summary>
                 <p class="panel-note small muted">选择至少两个已转换或已导入的 LeRobot 数据集。按勾选顺序拼接 Episodes，保留各自的 instruction，生成独立的新数据集；相同片段不会自动去重。</p>
                 <form id="merge-form" class="conversion-form">
                   <label for="merge-name">新数据集名称 <span class="required">*</span></label>
@@ -481,12 +535,12 @@
                     <div class="table-scroll"><table><thead><tr><th>选择 / 顺序</th><th>数据集</th><th>格式 / 帧率</th><th>数据规模</th><th>状态 / 兼容性</th></tr></thead><tbody id="merge-source-list"></tbody></table></div>
                   </div>
                   <div id="merge-summary" class="merge-summary small" aria-live="polite">请先选择机器人类型和来源数据集。</div>
-                  <p class="small muted">来源须具有相同的 LeRobot 版本、帧率、特征结构与模拟标识。合并会重新编号并验证结构，完成后可在“预览与质检”查看结果或单独运行质检。</p>
+                  <p class="small muted">来源须具有相同的 LeRobot 版本、机器人、帧率、核心特征结构、split 与模拟标识。动作可用性和成功标记允许缺失，缺失值保留为未知，不补成成功或失败。合并保留轨迹数值与视频，仅重新编号并验证；结果可在“预览与质检”查看。</p>
                   <p class="small muted">新数据集自动开放给所有人读写，目录允许所有人进入。</p>
                   <div id="merge-warning" class="warning" hidden></div>
                   <div class="conversion-submit"><button id="merge-submit" class="primary" type="submit" disabled>创建合并任务</button><span class="small muted" id="merge-help">请选择至少两个兼容的数据集并填写名称。</span></div>
                 </form>
-              </section>
+              </details>
               <section class="panel">
                 <div class="panel-heading"><h2>合并任务与结果</h2><span class="step">MERGE QUEUE</span></div>
                 <div class="table-scroll"><table><thead><tr><th>新数据集 / 任务</th><th>来源 / 数据规模</th><th>进度</th><th>状态</th><th>操作</th></tr></thead><tbody id="merge-job-list"></tbody></table></div>
@@ -494,22 +548,38 @@
             </div>
             <div data-server-panel="annotations" hidden>
               <section class="panel">
-                <div class="panel-heading"><h2>创建自动标注任务</h2><span class="step">ARGUS REVIEW</span></div>
-                <p class="panel-note small muted">调用 Argus review 对已登记的可读 LeRobot 数据集逐 Episode 生成任务描述、事件时间线、关键动作、状态变化与完成情况。数据集只读，标注结果保存在独立的 annotations 目录，不修改 Doctor 质检结果。</p>
+                <div class="panel-heading"><h2>创建自动标注任务</h2><span class="step">AUTOMATIC REVIEW</span></div>
+                <p class="panel-note small muted">选择 API / Argus 或本地 Flora，对已登记的可读 LeRobot 数据集逐 Episode 生成标注。模板标注使用专用提示词和统一业务时间线，结果保存在独立目录，不修改来源数据或 Doctor 质检结果。</p>
                 <div id="annotation-unavailable" class="warning" hidden></div>
                 <form id="annotation-form" class="conversion-form">
-                  <label for="annotation-template">任务模板</label>
-                  <div class="action-row">
-                    <select id="annotation-template" disabled><option value="">自由分析（不使用模板）</option></select>
-                    <button id="annotation-template-refresh" class="secondary" type="button">刷新共享模板</button>
+                  <div class="conversion-grid">
+                    <div>
+                      <label for="annotation-engine">标注引擎 / 执行方式 <span class="required">*</span></label>
+                      <select id="annotation-engine" required disabled><option value="argus">API / Argus</option><option value="flora">Flora 本地</option></select>
+                      <p class="small muted" id="annotation-engine-summary">Argus 使用模型网关生成自由分析或模板初稿。</p>
+                    </div>
+                    <div>
+                      <label>执行环境</label>
+                      <p class="small" id="annotation-engine-status" aria-live="polite">正在读取引擎状态…</p>
+                      <p class="small muted" id="annotation-backend-status" aria-live="polite"></p>
+                    </div>
                   </div>
-                  <p id="annotation-template-summary" class="small muted">在数据集标注页面创建并保存共享模板后，可在这里选择。AI 会按模板生成可修改的初稿。</p>
                   <div class="conversion-grid">
                     <div>
                       <label for="annotation-dataset">数据集 <span class="required">*</span></label>
                       <select id="annotation-dataset" required disabled><option value="">正在读取可用数据集…</option></select>
                       <div id="annotation-dataset-summary" class="source-summary small muted">请选择机器人类型和已登记的数据集。</div>
                     </div>
+                  </div>
+                  <div data-annotation-argus-only>
+                    <label for="annotation-template">任务模板</label>
+                    <div class="action-row">
+                      <select id="annotation-template" disabled><option value="">自由分析（不使用模板）</option></select>
+                      <button id="annotation-template-refresh" class="secondary" type="button">刷新共享模板</button>
+                    </div>
+                    <p id="annotation-template-summary" class="small muted">在数据集标注页面创建并保存共享模板后，可在这里选择。AI 会按模板生成可修改的初稿。</p>
+                  </div>
+                  <div class="conversion-grid" data-annotation-argus-only>
                     <div>
                       <label for="annotation-model">标注模型 <span class="required">*</span></label>
                       <div class="action-row">
@@ -520,7 +590,7 @@
                       <p class="small annotation-model-warning" id="annotation-model-price" hidden aria-live="polite"></p>
                     </div>
                   </div>
-                  <div class="conversion-grid">
+                  <div class="conversion-grid" id="annotation-gateway-fields" data-annotation-api-only>
                     <div>
                       <label for="annotation-base-url">模型 baseURL（可选）</label>
                       <input id="annotation-base-url" type="url" autocomplete="off" placeholder="留空使用服务器默认" disabled />
@@ -532,8 +602,8 @@
                       <p class="small muted">仅保存在 Server 内存，任务结束或取消后清除；不写入任务记录、日志、导出结果或页面详情。</p>
                     </div>
                   </div>
-                  <div class="conversion-grid">
-                    <div>
+                  <div class="conversion-grid" data-annotation-argus-only>
+                    <div data-annotation-api-only>
                       <label for="annotation-cap">本次费用上限（USD）</label>
                       <input id="annotation-cap" type="number" min="0.01" step="0.01" required disabled />
                       <p class="small muted" id="annotation-budget" aria-live="polite">正在读取预算…</p>
@@ -541,10 +611,10 @@
                     <div>
                       <label for="annotation-concurrency">并发 Episode 数</label>
                       <input id="annotation-concurrency" type="number" min="1" max="64" step="1" required disabled />
-                      <p class="small muted">并发越高，模型网关负载和峰值费用越高。</p>
+                      <p class="small muted">并发决定同时执行的 Episode 数，受部署资源配置限制。</p>
                     </div>
                   </div>
-                  <div class="conversion-grid">
+                  <div class="conversion-grid" data-annotation-argus-only>
                     <div>
                       <label for="annotation-reasoning">推理强度</label>
                       <select id="annotation-reasoning" disabled>
@@ -557,7 +627,7 @@
                         <option value="xhigh">xhigh</option>
                       </select>
                     </div>
-                    <div>
+                    <div data-annotation-api-only>
                       <label for="annotation-inspection">证据检查</label>
                       <select id="annotation-inspection" disabled>
                         <option value="auto">auto · 按数据自动选择</option>
@@ -566,26 +636,35 @@
                       </select>
                     </div>
                   </div>
-                  <div class="conversion-grid">
+                  <div class="conversion-grid" data-annotation-argus-only>
                     <div>
-                      <label for="annotation-sample-fps">采样帧率（留空使用 Argus 默认）</label>
+                      <label for="annotation-sample-fps">采样帧率 Hz（每秒帧数）</label>
                       <input id="annotation-sample-fps" type="number" min="0.1" max="10" step="0.1" disabled />
+                      <p class="small muted">所有来源相机使用统一时间基准。</p>
                     </div>
                     <div>
                       <label for="annotation-max-tokens">单 Episode 输出 token 上限</label>
                       <input id="annotation-max-tokens" type="number" min="256" max="200000" step="1" required disabled />
                     </div>
                   </div>
-                  <label class="check-label" for="annotation-field-dictionary"><input id="annotation-field-dictionary" type="checkbox" disabled />允许模型解释来源字段的含义</label>
-                  <label for="annotation-note">任务说明（可选）</label>
+                  <div class="conversion-grid" data-annotation-argus-only>
+                    <div><label for="annotation-scope">运行范围</label><select id="annotation-scope"><option value="full">直接全量</option><option value="trial">任选一至五条试跑</option><option value="selection">仅重算明确选择的 Episode</option></select><p class="small muted">试跑不会自动启动全量；同配置可明确继续并复用成功结果。改参数时在这里决定重算范围。</p><p id="annotation-execution-support" class="small muted"></p></div>
+                    <div><label for="annotation-selected-episodes">Episode 编号（逗号分隔）</label><input id="annotation-selected-episodes" placeholder="例如：1, 4, 9" disabled><p class="small muted">填写来源实际数字编号；不以所有 subtask 总次数代替。</p></div>
+                  </div>
+                  <div class="conversion-grid" id="annotation-boundary-options">
+                    <div><label for="annotation-boundary-target">模板边界误差目标（秒）</label><input id="annotation-boundary-target" type="number" min="0.01" max="5" step="0.01" value="0.2"><p class="small muted">质量目标待真实模型验证；加密取证无法确定时标待复核。</p></div>
+                    <div><label for="annotation-boundary-window">交界附近取证窗口（±秒）</label><input id="annotation-boundary-window" type="number" min="0.2" max="30" step="0.1" value="1.0"><p class="small muted" id="annotation-boundary-cost">粗定位后在窗口内加密采样，额外调用、重试和未结算预留均计入预算。</p></div>
+                  </div>
+                  <label class="check-label" for="annotation-field-dictionary" data-annotation-api-only><input id="annotation-field-dictionary" type="checkbox" disabled />允许模型解释来源字段的含义</label>
+                  <label for="annotation-note">任务说明 / 标注说明（可选）</label>
                   <textarea id="annotation-note" maxlength="4000" rows="3" disabled placeholder="例如：这是双臂衣物折叠示教，关注抓取、对折和放置阶段。"></textarea>
-                  <div class="conversion-submit"><button id="annotation-submit" class="primary" type="submit" disabled>提交自动标注</button><span id="annotation-help" class="small muted">正在读取 Argus 配置…</span></div>
+                  <div class="conversion-submit"><button id="annotation-submit" class="primary" type="submit" disabled>提交自动标注</button><span id="annotation-help" class="small muted">正在读取标注配置…</span></div>
                 </form>
               </section>
               <section class="panel">
                 <div class="panel-heading"><h2>标注任务</h2><span class="step">ANNOTATION QUEUE</span></div>
                 <div class="table-scroll"><table>
-                  <thead><tr><th>数据集 / 任务</th><th>模型</th><th>进度</th><th>费用</th><th>状态</th><th>操作</th></tr></thead>
+                  <thead><tr><th>数据集 / 任务</th><th>引擎 / 模型</th><th>进度</th><th>费用</th><th>状态</th><th>操作</th></tr></thead>
                   <tbody id="annotation-list"></tbody>
                 </table></div>
               </section>
@@ -615,18 +694,15 @@
                 </section>
                 <div class="annotation-log">
                   <div class="episode-toolbar"><strong>执行日志</strong><span class="annotation-log-tools"><select id="annotation-log-select"></select><button class="text-button" type="button" data-annotation-log-refresh>刷新日志</button></span></div>
-                  <pre id="annotation-log-output">选择日志查看 Argus 执行过程。</pre>
+                  <pre id="annotation-log-output">选择日志查看自动标注执行过程。</pre>
                 </div>
                 <details id="annotation-episode-detail" class="annotation-episode-detail" hidden><summary>Episode 原始结果</summary><pre id="annotation-episode-json"></pre></details>
               </section>
             </div>
-            <section class="panel" id="job-detail-panel" hidden>
-              <div class="panel-heading"><h2 id="job-detail-title">任务详情</h2><button class="text-button" id="close-detail">关闭</button></div>
-              <div id="job-detail"></div>
-            </section>
+            
           </section>
           <footer>
-            BodyPipeline
+            imply
             <span>原始数据 · 转换 · 质检 · 预览</span>
           </footer>
         </main>
@@ -638,11 +714,14 @@
         <div class="dataset-delete-body">
           <p class="small muted">续跑需要模型访问凭据。密钥只保存在 Server 内存中，任务结束或取消后清除；不写入任务记录、日志或导出结果。</p>
           <p class="small muted" id="annotation-resume-hint"></p>
-          <p class="small muted">模板任务会保留有效初稿，对不符合模板的模型回复重新请求；重试费用计入本次预算。</p>
+          <p class="small muted" id="annotation-resume-cost">模板任务会保留有效初稿，对不符合模板的模型回复重新请求；重试费用计入本次预算。</p>
           <label for="annotation-resume-base-url">模型 baseURL（留空使用服务器默认）</label>
           <input id="annotation-resume-base-url" type="url" autocomplete="off" placeholder="https://gateway.example.com/v1" />
           <label for="annotation-resume-api-key">模型 API Key（服务器已有默认密钥时可留空）</label>
           <input id="annotation-resume-api-key" type="password" autocomplete="off" />
+<label class="check-label"><input type="checkbox" id="annotation-continue-full">明确继续全量，沿用相同配置与已成功结果</label>
+<label>新的累计费用上限（可留空）<input type="number" min="0.01" step="0.01" id="annotation-resume-cap"></label>
+
           <div class="conversion-submit"><button type="button" class="secondary" id="annotation-resume-cancel">取消</button><button class="primary" id="annotation-resume-submit" type="submit">重新加入队列</button></div>
         </div>
       </form>
@@ -660,6 +739,6 @@
         </div>
       </form>
     </dialog>
-    <button type="button" class="theme-toggle login-theme-toggle" data-theme-toggle aria-label="切换深夜与浅色模式"><span class="theme-label-light">浅色模式</span><span class="theme-label-dark">深夜模式</span></button>
+    <button type="button" class="theme-toggle login-theme-toggle" data-login-theme-toggle aria-label="切换登录页明暗主题"><span class="login-theme-label">深色模式</span></button>
   </body>
 </html>

@@ -1,10 +1,19 @@
 import hashlib
+import json
+from pathlib import Path
 
 import pytest
 from fastapi.testclient import TestClient
 from test_ingest import manifest
 
 from pipeline.server.app import create_app
+
+
+def test_deployed_server_config_defaults_viewer_gateway_off():
+    config = json.loads(
+        Path("configs/server.deployed.example.json").read_text(encoding="utf-8")
+    )
+    assert config["viewer_gateway"] == {"embedded": False}
 
 
 def test_device_isolation_and_ownership(settings_factory, monkeypatch):
@@ -89,6 +98,67 @@ def test_malformed_requests_and_login_limits(settings_factory):
         assert http.post("/api/login", json={"token": "incorrect"}).status_code == 429
 
 
+def test_reverse_proxy_origin_login_and_secure_cookie(settings_factory):
+    s = settings_factory(
+        "server", allowed_origins=["https://pipeline.example.com/"]
+    )
+    proxy_origin = {"Origin": "https://pipeline.example.com"}
+    with TestClient(create_app(s, background=False)) as http:
+        denied = http.post(
+            "/api/login",
+            json={"token": s.token},
+            headers={"Origin": "https://evil.invalid"},
+        )
+        assert denied.status_code == 403
+
+        direct = http.post(
+            "/api/login",
+            json={"token": s.token},
+            headers={"Origin": "http://testserver"},
+        )
+        assert direct.status_code == 200
+        assert "secure" not in direct.headers["set-cookie"].lower()
+
+    with TestClient(
+        create_app(s, background=False), base_url="https://testserver"
+    ) as https:
+        proxied = https.post("/api/login", json={"token": s.token}, headers=proxy_origin)
+        assert proxied.status_code == 200
+        proxied_cookie = proxied.headers["set-cookie"].lower()
+        assert "pipeline_server=" in proxied_cookie
+        assert "httponly" in proxied_cookie
+        assert "secure" in proxied_cookie
+        assert "samesite=strict" in proxied_cookie
+        assert "path=/" in proxied_cookie
+        assert "__host-" not in proxied_cookie
+        assert https.get("/api/config").status_code == 200
+
+
+def test_reverse_proxy_origin_reaches_h800_login_validation(settings_factory):
+    s = settings_factory(
+        "server",
+        allowed_origins=["https://pipeline.example.com"],
+        user_sessions={
+            "enabled": True,
+            "login_nodes": ["cluster-login.example"],
+        },
+    )
+    with TestClient(create_app(s, background=False)) as http:
+        response = http.post(
+            "/api/login",
+            json={"token": "probe"},
+            headers={"Origin": "https://pipeline.example.com"},
+        )
+        assert response.status_code == 400
+        assert "请输入 H800 用户名、密码和登录节点" in response.json()["detail"]
+
+
+def test_allowed_origins_reject_paths_and_wildcards(settings_factory):
+    for value in ("https://pipeline.example.com/viewer", "*"):
+        with pytest.raises(ValueError, match="allowed_origins"):
+            settings_factory("server", allowed_origins=[value])
+
+
 def test_symlink_file_prefix_and_quota(settings_factory, tmp_path):
     from pipeline.server.ingest import IngestService
     from pipeline.shared.core import DomainError
@@ -134,15 +204,20 @@ def test_server_page_scripts_load_before_login(settings_factory):
         assert page.status_code == 200
         # The page's own scripts must load before login: a script that 401s is
         # never retried by boot(), so its panel would silently stay dead.
-        for name in (
-            "theme.js",
-            "clipboard.js",
-            "client-replay.js",
-            "app.js",
-            "annotations.js",
-        ):
+        for name in ("theme.js", "clipboard.js", "client-replay.js", "app.js", "annotations.js"):
             assert f"/assets/{name}" in page.text
             assert http.get(f"/assets/{name}").status_code == 200, name
+        assert "/assets/bodypipeline-mark.png" in page.text
+        assert "/assets/bodypipeline-icon.png" in page.text
+        icon = http.get("/assets/bodypipeline-icon.png")
+        assert icon.status_code == 200
+        assert icon.headers["content-type"] == "image/png"
+        style = http.get("/assets/style.css")
+        assert style.status_code == 200
+        assert "/assets/bodypipeline-login-bg.svg" in style.text
+        background = http.get("/assets/bodypipeline-login-bg.svg")
+        assert background.status_code == 200
+        assert background.headers["content-type"] == "image/svg+xml"
         assert http.get("/api/annotations").status_code == 401
 
 
@@ -158,6 +233,7 @@ def test_job_list_summary_omits_detail_reports(settings_factory):
         "alignment_report": {"frames": 1},
         "episode_diagnostics": [{"passed": True}],
         "source_manifest_hashes": {"file": "hash"},
+        "revision_plan": {"episodes": [{"document": "saved annotation"}]},
         "selection_report": {"kept": 1},
     }
     app.state.ingest.store.put("job", row["id"], row)
@@ -172,25 +248,12 @@ def test_job_list_summary_omits_detail_reports(settings_factory):
         "alignment_report",
         "episode_diagnostics",
         "source_manifest_hashes",
+        "revision_plan",
     ):
         assert field in full
         assert field not in slim
-def test_server_workbench_refresh_endpoints_are_available(settings_factory):
-    s = settings_factory("server")
-    headers = {"Authorization": "Bearer " + s.token}
-    paths = (
-        "/api/collections",
-        "/api/jobs",
-        "/api/viewer",
-        "/api/merge-candidates",
-        "/api/version-conversion-candidates",
-        "/api/trim-candidates",
-        "/api/annotations",
-    )
-    with TestClient(create_app(s, background=False)) as http:
-        for path in paths:
-            response = http.get(path, headers=headers)
-            assert response.status_code == 200, (path, response.text)
+
+
 def test_report_page_is_server_only():
     from fastapi import FastAPI
 

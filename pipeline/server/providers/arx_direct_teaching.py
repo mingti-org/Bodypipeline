@@ -16,7 +16,11 @@ from pipeline.shared.core import DomainError, atomic_json, digest
 from pipeline.shared.hdf5 import AGILEX_ALIGNED_SCHEMA
 
 from ..conversion_options import normalize_options
-from ..episode_validation import EpisodeValidationError
+from ..episode_validation import (
+    ROLLOUT_RESULT_CODES,
+    EpisodeValidationError,
+    rollout_result,
+)
 from ..quality import validate_robot_policy
 from .aloha_hdf5 import AlohaHDF5Provider
 from .gripper_closure import capabilities, correct_actions
@@ -31,7 +35,90 @@ SOURCES = (*CAMERAS, "left_arm", "right_arm")
 # RLinf RECAP reads this per-frame column from rollout datasets and uses the
 # last frame of each episode to assign the terminal failure reward.
 IS_SUCCESS = "is_success"
+ACTION_VALID = "action_valid"
+ROLLOUT_RESULT = "rollout_result"
+VLA_ACTION_SOURCE = "vla_selected_joint_target_v1"
+ROLLOUT_TARGET_MAPPING = "rollout_measured_targets_gripper_uplift_v2"
 _RESULT_TO_SUCCESS = {"success": True, "failed": False, "aborted": False}
+
+
+def _uses_rollout_measured_targets(report: dict) -> bool:
+    """Require consistent recorded provenance, never a dataset ID or filename."""
+    valid = report["action_valid"]
+    rollout = report["metadata"].get("rollout")
+    declared_vla = (
+        isinstance(rollout, dict)
+        and rollout.get("action_definition") == VLA_ACTION_SOURCE
+    )
+    if valid is None:
+        if declared_vla:
+            raise EpisodeValidationError(
+                "Rollout 元数据声明 VLA 动作，但缺少对应来源标记或 action_valid"
+            )
+        return False
+    # _read already validates the HDF5 source attribute, boolean mask shape,
+    # metadata/session consistency, and measured fallback rows. Recheck the
+    # Rollout metadata here even for historical imports (exact_profile=False).
+    if (
+        not declared_vla
+        or type(rollout.get("action_valid_frames")) is not int
+        or rollout["action_valid_frames"] != int(valid.sum())
+    ):
+        raise EpisodeValidationError("Rollout 来源信息缺失或冲突，拒绝生成实测训练目标")
+    return True
+
+
+def _rollout_training_targets(state, action, profile, options=None):
+    """Use measured positions for every target; uplift only configured grippers.
+
+    Observations always remain measured. VLA predictions and fallback markers
+    never select target frames or determine correction headroom. Baseline
+    replacement also applies when gripper correction is disabled.
+    """
+    baseline = state.copy()
+    if options is not None:
+        target, report = correct_actions(state, baseline, profile, options)
+    else:
+        target = baseline.copy()
+        report = {"channels": {}, "warnings": [], "changed_frames_any_channel": 0}
+    report["action_base_source"] = "observation.state"
+    report["input_action_source"] = VLA_ACTION_SOURCE
+    report["export_mapping_version"] = ROLLOUT_TARGET_MAPPING
+    report["changed_features"] = ["action"]
+    report["gripper_closure_enabled"] = options is not None
+    report["output_mapping"] = {
+        "scope": "all_joint_dimensions",
+        "action": "measured_trajectory_plus_optional_gripper_closure_uplift",
+        "observation.state": "original_measured_trajectory",
+    }
+    report["uplift_changed_frames_any_channel"] = report["changed_frames_any_channel"]
+    report["baseline_changed_frames_any_channel"] = int(
+        np.any(baseline != action, axis=1).sum()
+    )
+    report["changed_frames_by_feature"] = {
+        "action": int(np.any(target != action, axis=1).sum()),
+        "observation.state": 0,
+    }
+    report["changed_frames_any_channel"] = report["changed_frames_by_feature"]["action"]
+    for channel in report["channels"].values():
+        dimension = channel["dimension"]
+        changed = target[:, dimension] != action[:, dimension]
+        edges = np.flatnonzero(np.diff(np.r_[False, changed, False]))
+        channel["uplift_changed_frames"] = channel["changed_frames"]
+        channel["uplift_changed_intervals"] = channel["changed_intervals"]
+        channel["baseline_changed_frames"] = int(
+            (baseline[:, dimension] != action[:, dimension]).sum()
+        )
+        channel["changed_frames"] = int(changed.sum())
+        channel["changed_intervals"] = [
+            {"from_frame": int(start), "to_frame_exclusive": int(stop)}
+            for start, stop in zip(edges[::2], edges[1::2])
+        ]
+    report["warnings"] = [
+        warning.replace("动作保持原值", "未额外上抬；导出的训练目标以实测轨迹为基准")
+        for warning in report["warnings"]
+    ]
+    return state, target, report
 
 
 def _episode_is_success(metadata: dict) -> bool | None:
@@ -135,12 +222,21 @@ def _read(
                 if value.shape != (n, 14) or not np.isfinite(value).all():
                     raise EpisodeValidationError(f"ARX 字段维度或数值无效：{key}")
                 arrays[key] = value
-            for action, state in (
-                ("action", "observations/qpos"),
-                ("action_eef", "observations/eef"),
-            ):
-                if not np.array_equal(arrays[action], arrays[state]):
-                    raise EpisodeValidationError("ARX action 必须是同帧实测轨迹副本")
+            action_source = h.attrs.get("rollout_action_source")
+            action_valid = None
+            if action_source == VLA_ACTION_SOURCE and ACTION_VALID in h:
+                action_valid = h[ACTION_VALID][:]
+                if action_valid.shape != (n,) or action_valid.dtype.kind != "b":
+                    raise EpisodeValidationError("ARX Rollout action_valid 无效")
+            elif action_source is not None or ACTION_VALID in h:
+                raise EpisodeValidationError(
+                    "ARX Rollout action 来源与 action_valid 不匹配"
+                )
+            measured = slice(None) if action_valid is None else ~action_valid
+            if not np.array_equal(
+                arrays["action"][measured], arrays["observations/qpos"][measured]
+            ) or not np.array_equal(arrays["action_eef"], arrays["observations/eef"]):
+                raise EpisodeValidationError("ARX 实测动作字段必须与同帧实测轨迹一致")
             raw_first = h.attrs.get("recording_mode") == "raw_first"
             source = np.stack(
                 [
@@ -225,6 +321,16 @@ def _read(
                     raise EpisodeValidationError("ARX 文件元数据与采集属性不一致")
             elif exact_profile:
                 raise EpisodeValidationError("ARX HTTP 采集缺少 metadata")
+            if action_valid is not None and exact_profile:
+                rollout = metadata.get("rollout")
+                if (
+                    not isinstance(rollout, dict)
+                    or rollout.get("action_definition") != VLA_ACTION_SOURCE
+                    or rollout.get("action_valid_frames") != int(action_valid.sum())
+                ):
+                    raise EpisodeValidationError(
+                        "ARX Rollout 的动作来源与上传元数据不匹配"
+                    )
     except DomainError:
         raise
     except (KeyError, ValueError, TypeError, OSError) as exc:
@@ -239,6 +345,7 @@ def _read(
         "cameras": cameras,
         "state": arrays["observations/qpos"],
         "action": arrays["action"],
+        "action_valid": action_valid,
         "metadata": metadata,
         "clock": "source" if raw_first else "monotonic",
         "capture_contract_match": capture_contract_match,
@@ -295,7 +402,7 @@ class ARXDirectTeachingProvider(AlohaHDF5Provider):
                 raise DomainError(f"ARX {key} 无效")
 
     def conversion_capabilities(self, profile: dict) -> dict:
-        return capabilities(profile)
+        return {**capabilities(profile), "rollout_result_filter": True}
 
     def episode_metadata(self, path: Path, profile: dict) -> dict:
         self.validate_profile(profile)
@@ -341,12 +448,22 @@ class ARXDirectTeachingProvider(AlohaHDF5Provider):
         report = _read(package, profile, require_capture_contract=False)
         is_success = _episode_is_success(report["metadata"])
         corrections = {}
-        if "gripper_closure" in (options or {}):
+        if _uses_rollout_measured_targets(report):
+            report["state"], report["action"], target_report = (
+                _rollout_training_targets(
+                    report["state"],
+                    report["action"],
+                    profile,
+                    (options or {}).get("gripper_closure"),
+                )
+            )
+            corrections["rollout_training_target"] = target_report
+            if "gripper_closure" in (options or {}):
+                corrections["gripper_closure"] = target_report
+        elif "gripper_closure" in (options or {}):
+            # Ordinary teaching captures retain their existing conversion path.
             report["action"], corrections["gripper_closure"] = correct_actions(
-                report["state"],
-                report["action"],
-                profile,
-                options["gripper_closure"],
+                report["state"], report["action"], profile, options["gripper_closure"]
             )
         times, fps = report["times"], profile["output_fps"]
         count = int(math.floor(times[-1] * fps + 1e-7)) + 1
@@ -390,6 +507,16 @@ class ARXDirectTeachingProvider(AlohaHDF5Provider):
                 output.create_dataset(
                     "action", data=report["action"][indices], compression="gzip"
                 )
+                if report["action_valid"] is not None:
+                    # This attribute and mask describe the RAW VLA source only.
+                    # Exported action values follow the measured-target contract.
+                    output.attrs["rollout_action_source"] = VLA_ACTION_SOURCE
+                    output.attrs["training_target_mapping"] = ROLLOUT_TARGET_MAPPING
+                    output.create_dataset(
+                        ACTION_VALID,
+                        data=report["action_valid"][indices],
+                        compression="gzip",
+                    )
                 if is_success is not None:
                     # One scalar bool per frame. LeRobot declares scalar
                     # features as shape [1] but stores them as plain columns;
@@ -400,6 +527,17 @@ class ARXDirectTeachingProvider(AlohaHDF5Provider):
                         data=np.full(count, is_success, dtype=bool),
                         compression="gzip",
                     )
+                # Keep the four-way result available when labelled and
+                # unlabelled episodes share a single converted schema.
+                output.create_dataset(
+                    ROLLOUT_RESULT,
+                    data=np.full(
+                        count,
+                        ROLLOUT_RESULT_CODES[rollout_result(report["metadata"])],
+                        dtype=np.int64,
+                    ),
+                    compression="gzip",
+                )
                 output.create_dataset("timestamp", data=grid)
                 output.create_dataset("source_frame_index", data=indices)
                 output.create_dataset(
@@ -489,24 +627,41 @@ class ARXDirectTeachingProvider(AlohaHDF5Provider):
         if not hdf5_files:
             raise DomainError("对齐结果中没有可转换的 HDF5 episode")
         labelled = []
+        masked = []
         for path in hdf5_files:
             with h5py.File(path, "r") as handle:
                 labelled.append(IS_SUCCESS in handle)
-        if any(labelled) and not all(labelled):
-            raise DomainError(
-                "ARX Rollout 数据集中部分 episode 缺少 success/failed 标记；"
-                "请只选择带结果标记的 episode"
-            )
-        extra_numeric_fields = None
+                masked.append(ACTION_VALID in handle)
+        if any(masked) and not all(masked):
+            raise DomainError("请选择具有相同动作来源的 ARX episodes")
+        extra_numeric_fields = []
         if all(labelled):
-            extra_numeric_fields = [
+            extra_numeric_fields.append(
                 {
                     "source_key": IS_SUCCESS,
                     "target_key": IS_SUCCESS,
                     "dtype": "bool",
                     "names": ["success"],
                 }
-            ]
+            )
+        elif any(labelled):
+            extra_numeric_fields.append(
+                dict(
+                    source_key=ROLLOUT_RESULT,
+                    target_key=ROLLOUT_RESULT,
+                    dtype="int64",
+                    names=["result"],
+                )
+            )
+        if all(masked):
+            extra_numeric_fields.append(
+                dict(
+                    source_key=ACTION_VALID,
+                    target_key=ACTION_VALID,
+                    dtype="bool",
+                    names=["vla_action_available"],
+                )
+            )
         preset = write_hdf5_preset(
             source,
             profile,
@@ -516,7 +671,7 @@ class ARXDirectTeachingProvider(AlohaHDF5Provider):
             # byte-for-byte identical to before this change.
             name=(
                 "bodypipeline_arx_direct_teaching"
-                if extra_numeric_fields is not None
+                if extra_numeric_fields
                 else "bodypipeline_aloha_hdf5"
             ),
             extra_numeric_fields=extra_numeric_fields,
@@ -559,10 +714,24 @@ class ARXDirectTeachingProvider(AlohaHDF5Provider):
         info_path = dataset / "meta/info.json"
         info = json.loads(info_path.read_text())
         feature = info.get("features", {}).get(IS_SUCCESS)
-        if feature is None:
-            return
-        feature.update(names=["success"], semantic_type="episode_success")
-        atomic_json(info_path, info)
+        action_mask = info.get("features", {}).get(ACTION_VALID)
+        if feature is not None:
+            feature.update(names=["success"], semantic_type="episode_success")
+        if action_mask is not None:
+            action_mask.update(
+                names=["vla_action_available"], semantic_type="action_validity"
+            )
+        outcome = info.get("features", {}).get(ROLLOUT_RESULT)
+        if outcome is not None:
+            outcome.update(
+                names=["result"],
+                semantic_type="rollout_result",
+                value_labels={
+                    value: label for label, value in ROLLOUT_RESULT_CODES.items()
+                },
+            )
+        if feature is not None or action_mask is not None or outcome is not None:
+            atomic_json(info_path, info)
 
     def quality(self, aligned: Path, profile: dict, synthetic: bool = False) -> dict:
         report = super().quality(aligned, profile, synthetic=synthetic)
@@ -586,6 +755,10 @@ class ARXDirectTeachingProvider(AlohaHDF5Provider):
                     raise DomainError("ARX Rollout is_success 维度与帧数不一致")
                 if not np.isin(values, (0, 1)).all():
                     raise DomainError("ARX Rollout is_success 只能为 0/1")
+            if ACTION_VALID in handle:
+                mask = handle[ACTION_VALID]
+                if mask.shape != (len(handle["action"]),) or mask.dtype.kind != "b":
+                    raise DomainError("ARX Rollout action_valid 无效")
         warnings = list(report.get("warnings", []))
         if not len(skew):
             if (

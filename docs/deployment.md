@@ -98,8 +98,8 @@ PIPELINE_BRIDGE_TOKEN
 
 | 变量 | 要求 |
 | --- | --- |
-| `PIPELINE_TOKEN` | 至少 24 字符，用于 Server / Viewer 网页登录；Client 本地页面不要求网页密钥 |
-| `PIPELINE_DEVICE_TOKEN` | 至少 24 字符，与用户密钥不同，用于 Client 向 Server 上传 |
+| `PIPELINE_TOKEN` | 至少 24 字符，用于 Client / Server / Viewer 网页登录 |
+| `PIPELINE_DEVICE_TOKEN` | 至少 24 字符，与用户密钥不同，用于上传 |
 | `PIPELINE_BRIDGE_TOKEN` | 至少 24 字符，仅用于 Client ↔ Bridge |
 
 多设备 Server 使用 `devices` 注册表时，每台机器人应通过独立 `token_env` 注入密钥。不要把密钥写入 JSON、Git、脚本参数或前端 localStorage。
@@ -161,6 +161,7 @@ PIPELINE_BRIDGE_TOKEN
   "default_profile": "agilex_aloha",
   "auto_process": false,
   "viewer_origin": "http://127.0.0.1:8082",
+  "allowed_origins": [],
   "letools_bin": "/opt/bodypipeline/.runtime/letools-venv/bin/letools",
   "tianji_provider_bin": "/opt/bodypipeline/.runtime/letools-venv/bin/tianji-provider",
   "viewer_bun": "/opt/bodypipeline/.runtime/viewer-toolchain/node_modules/.bin/bun"
@@ -177,6 +178,7 @@ PIPELINE_BRIDGE_TOKEN
 | `default_profile` | 未显式绑定设备的默认 Runtime ID；多个 Runtime 时必填 |
 | `auto_process` | 是否自动处理单个上传；批量工作流建议 `false` |
 | `viewer_origin` | 浏览器可访问的 Viewer 根地址 |
+| `allowed_origins` | 上游 TLS 终止时额外接受的浏览器 Origin；直连请求 Origin 自动放行 |
 | `letools_bin` | letools CLI |
 | `tianji_provider_bin` | Tianji MCAP inspect CLI，与 `letools_bin` 使用同一 Python 环境 |
 | `viewer_bun` | Bun 可执行文件，留空时从 `PATH` 查找 |
@@ -186,6 +188,13 @@ PIPELINE_BRIDGE_TOKEN
 内置 Provider：`agilex`（AgileX 时间戳流与 HDF5 采集包）、`aloha_hdf5`（上游 ALOHA 风格逐 episode HDF5，按 Profile 声明的字段做 schema 翻译）和 `tianji`（Tianji/Marvin Pro MCAP 录制）。`provider` 必须是这些已注册的 ID；未注册的取值会在启动时直接报错。
 
 `import_roots` 也会被加入数据集预览的允许根。不要配置 `/` 或包含敏感数据的父目录。
+
+当 HTTPS 在 HAProxy 等上游终止、再以明文 HTTP 转发到 Server 时，后端看到的
+`request.url.scheme` 是 `http`。此时把浏览器实际使用的精确 origin 写入
+`allowed_origins`，例如 `https://pipeline.example.com`；不要带路径或通配符。
+直连 `http://<host>:8081` 仍由请求自身 Origin 自动放行。通过 HTTPS Origin
+登录时 Cookie 自动增加 `Secure`，HTTP 直连登录不受影响。嵌入式 Viewer 与
+Server 共用 8081 origin，因此 `viewer_origin` 也应指向同一个 HTTPS origin。
 
 ### 3.4 多设备注册
 
@@ -228,7 +237,7 @@ uv run --locked python scripts/demo.py
 | Server | `http://127.0.0.1:8081` |
 | Viewer | `http://127.0.0.1:8082/` |
 
-首次运行生成 `.runtime/local-credentials.json`，权限为 `0600`。使用 `PIPELINE_TOKEN` 登录 Server 与 Viewer；Client 页面直接使用可信设备内网，上传仍由 `PIPELINE_DEVICE_TOKEN` 授权。
+首次运行生成 `.runtime/local-credentials.json`，权限为 `0600`。使用 `PIPELINE_TOKEN` 登录 Client / Server 与 Viewer。
 
 基础演示使用 `processing_mode=demo`，不会生成真实 LeRobot 数据。安装工具链后可运行：
 
@@ -542,6 +551,104 @@ Server 内存中，任务结束、取消或 Server 重启后清除；不会写�
 - 标注任务运行期间不能永久删除来源数据集；任务结束后标注结果独立保留，不随
   数据集删除而移除。Doctor 质检逻辑和结论不受影响。
 
+#### Flora 本地自动标注
+
+自动标注页与 `/api/annotations` 的 `engine` 字段可选择 `argus` 或 `flora`。
+旧任务和未指定 `engine` 的请求继续使用 Argus。两种引擎共用任务记录、取消、
+续跑、日志、Episode 查看、导出和 Subtask 数据集队列，但执行、凭据与结果格式
+彼此隔离。Flora 不读取 Argus/OpenAI 密钥，也不检查 USD 预算。
+
+首期只接入 **Flora-TempSeg + Flora-Captioner**，不启用 Flora-Rewarder，也不支持
+Argus 共享任务模板。Flora 在 H800 上通过 `srun` 运行，每个 Episode 申请一个
+GPU；视频会先按 120 秒、7200 帧上限切分，模型输出再合并回 Episode 时间轴。
+输出为带 `start_s`、`end_s`、`caption`、`status` 的 Segment，可继续使用现有
+Subtask 数据集生成功能。
+
+先按 NVIDIA 的模型许可和下载说明准备三份本地模型缓存：TempSeg adapter、
+Qwen3.5-9B base 和 Captioner。`src` 既可以是 Flora GitHub checkout，也可以
+是只下载了模型文件且根目录包含 `infer.py` 的模型仓库。安装检查不会自动下载权重：
+
+```bash
+FLORA_SRC=/workspace/flora/Flora-TempSeg \
+FLORA_PYTHON=/workspace/flora/.venv-annotation/bin/python \
+FLORA_MODEL_CACHE=/workspace/flora/models \
+FLORA_HF_HOME=/workspace/flora/huggingface \
+bash scripts/install_flora.sh
+```
+
+当前 H800 的 `/workspace/flora/Flora-TempSeg` 和
+`/workspace/flora/Flora-Captioner` 已经是模型仓库目录。可让安装器在
+`FLORA_MODEL_CACHE` 下建立两个稳定名称的符号链接，避免复制约 100 GB 权重：
+
+```bash
+FLORA_SRC=/workspace/flora/Flora-TempSeg \
+FLORA_PYTHON=/workspace/flora/.venv-annotation/bin/python \
+FLORA_TEMPSEG_MODEL=/workspace/flora/Flora-TempSeg \
+FLORA_CAPTIONER_MODEL=/workspace/flora/Flora-Captioner \
+FLORA_MODEL_CACHE=/workspace/flora/models \
+FLORA_HF_HOME=/workspace/flora/huggingface \
+FLORA_LINK_MODELS=1 \
+bash scripts/install_flora.sh
+```
+
+安装后目录契约是 `models/tempseg`、`models/captioner`，以及
+`huggingface/hub/models--Qwen--Qwen3.5-9B` 中的 Qwen 基座快照；也可把基座
+直接放在 `models/tempseg_base`。Flora 官方代码会从 `FLORA_MODEL_CACHE` 加载前
+两类模型，并从标准 Hugging Face 缓存加载 Qwen 基座。
+
+缺 Python 环境时可在首次安装显式设置 `FLORA_CREATE_ENV=1`。脚本会检查源码、
+Python 3.12/CUDA 依赖、`srun`、FFmpeg、FFprobe 和三份模型缓存；它不会创建
+RPC 服务，也不会下载 100 GB 以上的权重。受许可限制，Flora 模型仅按 NVIDIA
+研究许可证用于非商业研究和评估。
+
+在 Server 配置中按 Provider 建立受信任映射。`camera_roles` 使用数据集中真实的
+LeRobot video feature；至少配置 `main`，腕部相机可省略：
+
+```json
+{
+  "flora": {
+    "enabled": true,
+    "src": "/workspace/flora/Flora-TempSeg",
+    "python": "/workspace/flora/.venv-annotation/bin/python",
+    "srun": "srun",
+    "ffmpeg": "ffmpeg",
+    "ffprobe": "ffprobe",
+    "model_cache": "/workspace/flora/models",
+    "hf_home": "/workspace/flora/huggingface",
+    "hf_endpoint": "https://hf-mirror.com",
+    "partition": "dev",
+    "gpus": 1,
+    "cpus_per_task": 8,
+    "generation_timeout_seconds": 900,
+    "timeout_seconds": 14400,
+    "profiles": {
+      "agilex": {
+        "profile": "yam",
+        "yam32": false,
+        "camera_roles": {
+          "main": "observation.images.front",
+          "left_wrist": "observation.images.left_wrist",
+          "right_wrist": "observation.images.right_wrist"
+        }
+      }
+    }
+  }
+}
+```
+
+运行前应确认：
+
+- 启动 Server 的账号能读取上述路径，并能向配置分区提交 `srun` 作业。
+- 三路相机具有相同 FPS、帧数和时间戳；不满足时任务会明确失败，不会静默
+  选错相机或拉伸视频。
+- 同一块 80 GB GPU 不要并发运行多个 Flora 切片。官方样例在单张 H100 上处理
+  107 秒视频约需 23 分钟，实际耗时受模型缓存、视频和节点状态影响。
+- Flora 任务的产品位于 `annotations/<annotation_id>/flora/`，标准化结果位于
+  `annotations/<annotation_id>/episode_*.result.json`。续跑会跳过已经完成的
+  Episode；来源数据集在任务提交后发生变化时拒绝续跑。
+- Provider 配置由部署管理员维护；页面和 API 不按机器人型号猜测相机或 Flora
+  Profile。未绑定 Profile 的 Provider 会在提交时返回 422。
+
 ### 6.4.2 从标注生成 Subtask 数据集
 
 标注完成后，详情页的“Subtask 数据集”面板
@@ -770,7 +877,7 @@ ssh -N -L 18082:127.0.0.1:8082 <server-host>
 | Server 质检 | `/api/jobs/{id}/checks`、`/api/checks/*` |
 | Server Viewer | `POST/DELETE /api/jobs/{id}/viewer`、`GET /api/viewer` |
 
-Server 与 Viewer 管理 API 使用 `PIPELINE_TOKEN` 登录后的 Cookie；Client 本地管理 API 不要求网页密钥；设备上传 API 使用独立设备密钥；Bridge API 使用 `PIPELINE_BRIDGE_TOKEN` 且只允许 loopback。
+所有管理 API 使用 `PIPELINE_TOKEN` 登录后的 Cookie；设备 API 使用独立设备密钥；Bridge API 使用 `PIPELINE_BRIDGE_TOKEN` 且只允许 loopback。
 
 ## 10. 备份、迁移与清理
 

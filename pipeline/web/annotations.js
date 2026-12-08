@@ -1,7 +1,7 @@
 "use strict";
-// Automatic annotation page: create Argus review tasks over registered datasets,
-// follow their progress and inspect per-episode labels. Everything robot-specific
-// arrives from the server's Provider/Profile, never from this page.
+// Automatic annotation page: create Argus or local Flora tasks over registered
+// datasets, follow their progress and inspect per-episode labels. Everything
+// robot-specific arrives from the server's Provider/Profile, never this page.
 (() => {
   const $ = (id) => document.getElementById(id);
   const ACTIVE = new Set(["QUEUED", "RUNNING"]);
@@ -31,6 +31,11 @@
     failure: "未完成",
     unclear: "无法判断",
   };
+  const ENGINE_LABELS = {
+    argus: "Argus 云端",
+    codex: "本机 Codex",
+    flora: "Flora 本地",
+  };
   const panel = $("annotation-list")?.closest("[data-server-panel]");
   if (!panel) return;
 
@@ -53,9 +58,10 @@
   let viewerToken = 0;
   let visible = false;
   let bound = false;
-  let timer = null;
   let initializing = null;
   let loading = false;
+  let optionsAt = 0;
+  let lastRevision = null;
   let detailLoading = false;
   let submitting = false;
   let capTouched = false;
@@ -74,6 +80,7 @@
 
   const esc = (value) => ui?.esc(value) ?? String(value ?? "");
   const money = (value) => {
+    if (value == null) return "未知";
     const n = Number(value);
     return Number.isFinite(n) ? "$" + n.toFixed(4) : "—";
   };
@@ -88,6 +95,21 @@
   function selectedCandidate() {
     return candidates.find((item) => item.job_id === $("annotation-dataset").value) || null;
   }
+  function selectedEngine() {
+    return $("annotation-engine")?.value || options?.default_engine || "argus";
+  }
+  function engineConfig(id = selectedEngine()) {
+    return options?.engines?.[id] || { id, available: false, reason: "引擎未配置" };
+  }
+  function engineLabel(id) {
+    return options?.engines?.[id]?.label || ENGINE_LABELS[id] || id || "—";
+  }
+  function anyEngineAvailable() {
+    return Object.values(options?.engines || {}).some((item) => item?.available);
+  }
+  const isFlora = () => selectedEngine() === "flora";
+  const backendAvailable = () => Boolean(engineConfig().available);
+  const backendLabel = (row) => engineLabel(row.engine || row.backend);
 
   function renderTemplates() {
     const select = $("annotation-template");
@@ -108,19 +130,16 @@
   function renderTemplateSummary() {
     const id = $("annotation-template").value;
     const template = templateLibrary.templates.find((t) => t.id === id);
+    $("annotation-boundary-options").hidden = !template;
     $("annotation-template-summary").textContent = template
-      ? `${template.subtasks.length} 个固定 Subtask · ${template.fields.length} 个自定义字段（整条任务 / 每次尝试 / 单帧）。本次任务使用当前模板，之后修改模板不会改变这次结果。${options?.template_available ? "" : "服务器需重新运行 scripts/install_argus.sh 安装模板支持。"}`
-      : id ? "原模板已删除，请刷新并重新选择。" : "自由分析由 AI 自行描述动作。要使用固定 Subtask 和自定义字段，请先在数据集标注页面创建并保存共享模板，再刷新选择。";
+      ? `模板标注：${template.subtasks.length} 个固定 Subtask · ${template.fields.length} 个自定义字段。独立尝试与片段，专用提示词与业务校验，AI 初稿待人工核对。之后修改共享模板不会改变这次快照。${options?.template_available ? "" : "服务器需重新运行 scripts/install_argus.sh 安装模板支持。"}`
+      : id ? "原模板已删除，请刷新并重新选择。" : "自由分析保留 Argus 原生提示词、解析、结果与可直接导出的原生分析，不需要模板。模板标注使用固定 Subtask 和自定义字段。";
     updateSubmit();
   }
   function scopedCandidates() {
     const scope = $("server-robot-type")?.value || "";
     return scope ? candidates.filter((item) => item.robot_type === scope) : [];
   }
-  function activeCount() {
-    return rows.filter((row) => ACTIVE.has(row.state)).length;
-  }
-
   function modelInputs() {
     return {
       baseUrl: $("annotation-base-url").value.trim(),
@@ -134,7 +153,9 @@
   }
 
   function canFetchModels() {
-    if (!options?.available) return false;
+    if (isFlora() || !engineConfig("argus").available) {
+      return false;
+    }
     const { baseUrl, apiKey } = modelInputs();
     return Boolean(
       (baseUrl || options.gateway_configured) &&
@@ -148,7 +169,7 @@
 
   function updateModelControls() {
     const button = $("annotation-model-refresh");
-    const enabled = Boolean(options?.available) && canFetchModels() && !modelFetching;
+    const enabled = canFetchModels() && !modelFetching;
     button.disabled = !enabled;
     button.textContent = modelFetching ? "正在获取…" : "获取模型列表";
     updateSubmit();
@@ -256,7 +277,7 @@
     clearTimeout(modelFetchTimer);
     modelFetchTimer = null;
     updateModelControls();
-    if (!options?.available) return;
+    if (selectedEngine() !== "argus" || !engineConfig("argus").available) return;
     const { baseUrl, apiKey } = modelInputs();
     if (!(baseUrl || options.gateway_configured) || !(apiKey || options.api_key_configured)) {
       setModelStatus("填写 baseURL 与 API Key 后自动获取网关模型；未填写时使用服务器允许列表。");
@@ -269,17 +290,29 @@
     }, 400);
   }
 
-  function configure({ api, notice, esc: escFn, bytes }) {
-    ui = { api, notice, esc: escFn, bytes };
+  function configure({ api, notice, esc: escFn, bytes, refresh: refreshLists }) {
+    ui = { api, notice, esc: escFn, bytes, refresh: refreshLists };
+    options = null;
+    optionsAt = 0;
     if (!bound) {
       bind();
       bound = true;
     }
-    void init();
   }
 
   function bind() {
     $("annotation-form").addEventListener("submit", submit);
+    $("annotation-engine").addEventListener("change", () => {
+      clearTimeout(modelFetchTimer);
+      modelFetchedFor = "";
+      capTouched = false;
+      applyOptions(false);
+    });
+    $("annotation-scope").addEventListener("change", () => {
+      $("annotation-selected-episodes").disabled =
+        $("annotation-scope").value === "full";
+      updateSubmit();
+    });
     $("annotation-template").addEventListener("change", () => {
       templateChoiceInitialized = true;
       renderTemplateSummary();
@@ -346,6 +379,13 @@
         selectAnnotation(select.dataset.annotationSelect);
         return;
       }
+      const workbench = event.target.closest("[data-annotation-workbench]");
+      if (workbench) {
+        const row = rows.find(row => row.id === workbench.dataset.annotationWorkbench);
+        if (!row) return;
+        void ui.api(`/api/jobs/${row.job_id}/viewer`, "POST", {}).then(result => { window.location.href = result.url + "?tab=annotations"; }).catch(error => ui.notice(error.message, true));
+        return;
+      }
       const cancel = event.target.closest("[data-annotation-cancel]");
       if (cancel) {
         void cancelAnnotation(cancel.dataset.annotationCancel);
@@ -353,7 +393,7 @@
       }
       const resume = event.target.closest("[data-annotation-resume]");
       if (resume) {
-        openResume(resume.dataset.annotationResume);
+        void openResume(resume.dataset.annotationResume);
         return;
       }
       if (event.target.closest("[data-annotation-reload]")) {
@@ -417,7 +457,11 @@
     if (initializing) return initializing;
     initializing = (async () => {
       try {
-        options = await ui.api("/api/annotations/options");
+        const session = ui;
+        const fresh = await session.api("/api/annotations/options");
+        if (ui !== session) return;
+        options = fresh;
+        optionsAt = Date.now();
         applyOptions();
       } catch (error) {
         showUnavailable(error.message);
@@ -430,10 +474,15 @@
     }
   }
 
-  function setFormEnabled(enabled) {
+  function disableForm() {
     [
+      "annotation-engine",
       "annotation-dataset",
       "annotation-template",
+      "annotation-scope",
+      "annotation-selected-episodes",
+      "annotation-boundary-target",
+      "annotation-boundary-window",
       "annotation-model",
       "annotation-base-url",
       "annotation-api-key",
@@ -446,20 +495,129 @@
       "annotation-field-dictionary",
       "annotation-note",
     ].forEach((id) => {
-      $(id).disabled = !enabled;
+      $(id).disabled = true;
     });
+    $("annotation-template-refresh").disabled = true;
     updateSubmit();
     updateModelControls();
   }
 
-  function applyOptions() {
+  function renderEngineOptions() {
+    const select = $("annotation-engine");
+    const previous = select.value;
+    const entries = Object.values(options?.engines || {});
+    select.innerHTML = entries
+      .map((item) => {
+        const reason = item.available ? "" : " · 未就绪";
+        return `<option value="${esc(item.id)}">${esc(item.label || engineLabel(item.id))}${esc(reason)}</option>`;
+      })
+      .join("");
+    const ids = entries.map((item) => item.id);
+    const fallback = ids.includes(options?.default_engine)
+      ? options.default_engine
+      : entries.find((item) => item.available)?.id || ids[0] || "argus";
+    select.value = ids.includes(previous) ? previous : fallback;
+    select.disabled = entries.length === 0;
+  }
+
+  function applyEngineState() {
+    if (!options) {
+      disableForm();
+      return;
+    }
+    const engine = selectedEngine();
+    const config = engineConfig(engine);
+    const ready = Boolean(config.available);
+    const api = engine === "argus";
+    const flora = engine === "flora";
+    // The existing data marker covers every engine that can author a template.
+    const argus = !flora;
+    $("annotation-engine").disabled = !Object.keys(options.engines || {}).length;
+    $("annotation-dataset").disabled = !ready;
+    $("annotation-note").disabled = !ready;
+    document.querySelectorAll("[data-annotation-argus-only]").forEach((node) => {
+      node.hidden = !argus;
+    });
+    document.querySelectorAll("[data-annotation-api-only]").forEach((node) => {
+      node.hidden = !api;
+    });
+    [
+      "annotation-template",
+      "annotation-model",
+      "annotation-base-url",
+      "annotation-api-key",
+      "annotation-cap",
+      "annotation-concurrency",
+      "annotation-reasoning",
+      "annotation-inspection",
+      "annotation-sample-fps",
+      "annotation-max-tokens",
+      "annotation-field-dictionary",
+    ].forEach((id) => {
+      $(id).disabled = !argus || !ready;
+    });
+    $("annotation-base-url").disabled = !api || !ready;
+    $("annotation-api-key").disabled = !api || !ready;
+    $("annotation-cap").disabled = !api || !ready;
+    $("annotation-inspection").disabled = !api || !ready;
+    $("annotation-field-dictionary").disabled = !api || !ready;
+    $("annotation-template-refresh").disabled = !argus || !ready;
+    $("annotation-api-key").required = api && !options.api_key_configured;
+    $("annotation-api-key-required").hidden =
+      !api || Boolean(options.api_key_configured);
+    $("annotation-max-tokens").disabled = !argus || !ready;
+    $("annotation-max-tokens").required = api;
+    $("annotation-boundary-options").hidden =
+      flora || !$("annotation-template").value;
+    $("annotation-engine-summary").textContent = api
+      ? "Argus 使用模型网关生成自由分析或固定模板初稿，费用受本次上限和每日预算约束。"
+      : "Flora 在本机 Slurm GPU 上运行 TempSeg + Captioner；首期仅使用自由字幕 Segment，不使用共享模板。";
+    $("annotation-engine-status").textContent = ready
+      ? (api
+          ? "云端网关已配置；提交时再校验本次凭据和模型单价。"
+          : "本地执行环境已就绪；每个 Episode 使用独立的 Slurm GPU 分配。")
+      : (config.reason || "当前引擎未就绪");
+    $("annotation-backend-status").textContent = api
+        ? "API / Argus 使用服务器或本次任务的模型网关。"
+        : "Flora 使用本地推理，不产生模型 API 费用。";
+    $("annotation-execution-support").textContent = flora
+      ? "Flora 当前只支持全量运行；取消或中断后可从已完成 Episode 继续。"
+      : options.execution_contract_v2
+        ? options.unlimited
+          ? "已支持限定范围，以及每次逻辑请求最多三次自动重试；费用与用量继续记录，当前不限额。"
+          : "已支持限定范围，以及每次逻辑请求最多三次自动重试与累计预算预留。"
+        : "当前为旧 Argus：可用原生全量分析；试跑、选择范围及新的统一重试和预算契约需要先运行 scripts/install_argus.sh 更新工具链。";
+    const box = $("annotation-unavailable");
+    box.hidden = ready;
+    if (!ready) {
+      box.textContent = `${engineLabel(engine)}暂不可用：${config.reason || "部署配置不完整"}`;
+    }
+    $("annotation-help").textContent = !ready
+      ? "请按部署文档补齐该引擎所需的源码、解释器、模型与 Slurm 配置。"
+      : api
+        ? (options.api_key_configured
+            ? "提交后在独立队列执行，不会阻塞转换或 Doctor；服务器已配置默认模型密钥，本次可留空。"
+            : "提交后在独立队列执行，不会阻塞转换或 Doctor；请填写本次任务的模型 API Key。")
+        : "提交后在独立队列逐 Episode 运行本地 Flora；不消耗模型 API 费用，取消后可从已完成 Episode 继续。";
+    renderBudget();
+    updateModelControls();
+    updateSubmit();
+  }
+
+  function applyOptions(preserveValues = false) {
     if (!options) return;
+    renderEngineOptions();
+    const formValues = preserveValues ? Object.fromEntries([
+      "annotation-model", "annotation-reasoning", "annotation-concurrency",
+      "annotation-sample-fps", "annotation-note", "annotation-base-url",
+    ].map(id => [id, $(id).value])) : null;
     renderTemplates();
     const defaults = options.defaults || {};
-    $("annotation-model").innerHTML = (options.models || [])
+    const models = options.models || [];
+    $("annotation-model").innerHTML = models
       .map((model) => `<option value="${esc(model)}">${esc(model)}</option>`)
       .join("") || '<option value="">服务器未配置模型</option>';
-    $("annotation-model").value = options.default_model || (options.models || [])[0] || "";
+    $("annotation-model").value = options.default_model || models[0] || "";
     updateModelPricing();
     $("annotation-cap").value = Number(defaults.cap_usd || 0).toFixed(2);
     $("annotation-concurrency").value = String(defaults.concurrency || 8);
@@ -473,41 +631,38 @@
     if (defaultBaseUrl) {
       $("annotation-base-url").value = defaultBaseUrl;
     }
-    const needsKey = !options.api_key_configured;
+    const needsKey = selectedEngine() === "argus" && !options.api_key_configured;
     $("annotation-api-key").required = needsKey;
     $("annotation-api-key-required").hidden = !needsKey;
     $("annotation-base-url").placeholder = options.gateway_configured
       ? "留空使用服务器默认 baseURL"
       : "https://gateway.example.com/v1";
     capTouched = false;
-    const available = Boolean(options.available);
-    setFormEnabled(available);
-    if (available) {
-      $("annotation-unavailable").hidden = true;
-      $("annotation-help").textContent = options.api_key_configured
-        ? "提交后在独立队列执行，不会阻塞转换或 Doctor；服务器已配置默认模型密钥，本次可留空。"
-        : "提交后在独立队列执行，不会阻塞转换或 Doctor；请填写本次任务的模型 API Key。";
-    } else {
-      showUnavailable(options.reason || "服务器未找到可用的 Argus");
-    }
-    renderBudget();
-    updateModelControls();
+    applyEngineState();
+    const available = backendAvailable();
     if (
       available &&
+      selectedEngine() === "argus" &&
       options.gateway_configured &&
       options.api_key_configured &&
       !modelFetchedFor
     ) {
       scheduleModelFetch();
     }
+    if (formValues) {
+      Object.entries(formValues).forEach(([id, value]) => { $(id).value = value; });
+      updateModelPricing();
+      updateSubmit();
+    }
   }
 
   function showUnavailable(reason) {
-    setFormEnabled(false);
+    disableForm();
     const box = $("annotation-unavailable");
     box.hidden = false;
-    box.textContent = "自动标注暂不可用：" + reason;
-    $("annotation-help").textContent = "部署 Argus 后重启 Server 即可使用。";
+    box.textContent = "自动标注配置读取失败：" + reason;
+    $("annotation-engine-status").textContent = reason;
+    $("annotation-help").textContent = "请检查 Server 自动标注配置后重试。";
     setModelStatus("自动标注不可用，无法获取模型列表。");
   }
 
@@ -550,7 +705,7 @@
       return;
     }
     const last = item.annotation_last
-      ? `<span class="sub">上次任务：${esc(STATE_LABELS[item.annotation_last.state] || item.annotation_last.state)} · ${esc(item.annotation_last.model || "—")} · ${money(item.annotation_last.cost_usd)}</span>`
+      ? `<span class="sub">上次任务：${esc(STATE_LABELS[item.annotation_last.state] || item.annotation_last.state)} · ${esc(engineLabel(item.annotation_last.engine))} · ${esc(item.annotation_last.model || "—")} · ${money(item.annotation_last.cost_usd)}</span>`
       : "";
     box.innerHTML =
       `<strong>${esc(item.dataset_name)}</strong>` +
@@ -565,6 +720,14 @@
       box.textContent = "正在读取预算…";
       return;
     }
+    if (isFlora()) {
+      box.textContent =
+        "Flora 本地推理不产生模型 API 费用；每个 Episode 使用独立 Slurm GPU 分配，执行时长取决于模型和视频长度。";
+      return;
+    }
+    $("annotation-boundary-cost").textContent = options.unlimited
+      ? "粗定位后在窗口内加密采样，额外调用与重试的费用、用量及未结算状态继续记录；当前不限额。"
+      : "粗定位后在窗口内加密采样，额外调用、重试和未结算预留均计入预算。";
     if (options.unlimited) {
       const cap = $("annotation-cap");
       cap.required = false;
@@ -596,11 +759,22 @@
 
   function updateSubmit() {
     const button = $("annotation-submit");
-    const needsKey = !options?.api_key_configured;
+    const engine = selectedEngine();
+    const ready = Boolean(engineConfig(engine).available);
+    const dataset = Boolean($("annotation-dataset").value);
+    if (engine === "flora") {
+      const usable = ready && dataset && !submitting;
+      button.disabled = !usable;
+      button.textContent = submitting ? "正在提交…" : "提交 Flora 本地标注";
+      return;
+    }
+    const needsKey = engine === "argus" && !options?.api_key_configured;
     const model = $("annotation-model").value;
     const usable =
-      Boolean(options?.available) &&
-      Boolean($("annotation-dataset").value) &&
+      ready &&
+      dataset &&
+      ($("annotation-scope").value === "full" ||
+        options?.execution_contract_v2) &&
       Boolean(model) &&
       (options?.unlimited || modelPriced(model)) &&
       (!$("annotation-template").value || (options?.template_available && templateLibrary.templates.some((t) => t.id === $("annotation-template").value))) &&
@@ -608,45 +782,87 @@
       !modelFetching &&
       !submitting;
     button.disabled = !usable;
-    button.textContent = submitting ? "正在提交…" : "提交自动标注";
+    button.textContent = submitting
+      ? "正在提交…"
+      : "提交 Argus 云端标注";
   }
 
   async function refresh() {
-    if (!ui || loading) return;
+    if (visible) await ui?.refresh();
+  }
+
+  function acceptList(key, data) {
+    if (key === "annotationCandidates") {
+      candidates = data.items;
+      renderDatasetOptions();
+      updateSubmit();
+    } else {
+      rows = data.items;
+      renderList();
+    }
+  }
+
+  function resetScope() {
+    candidates = [];
+    rows = [];
+    selectedId = null;
+    detailRow = null;
+    lastRevision = null;
+    closeViewer();
+    $("annotation-detail-panel").hidden = true;
+    renderDatasetOptions();
+    renderList();
+    updateSubmit();
+  }
+
+  async function update(status, force = false) {
+    if (!ui || !visible || loading) return;
+    const session = ui, scope = $("server-robot-type").value;
     if (!options) await init();
     if (!options) return;
     loading = true;
     try {
-      const [candidateResult, list, freshOptions] = await Promise.all([
-        ui.api("/api/annotations/candidates"),
-        ui.api("/api/annotations"),
-        ui.api("/api/annotations/options"),
-      ]);
-      const wasAvailable = Boolean(options?.available);
-      options = freshOptions || options;
-      renderTemplates();
-      candidates = candidateResult.datasets || [];
-      rows = list || [];
-      if (options && !options.available) {
-        showUnavailable(options.reason || "服务器未找到可用的 Argus");
-      } else if (!wasAvailable && options?.available) {
-        applyOptions();
-      }
-      renderDatasetOptions();
-      renderList();
-      $("nav-annotation-count").textContent = String(activeCount());
-      if (selectedId) {
-        const row = rows.find((item) => item.id === selectedId);
-        if (row) {
-          detailRow = row;
-          renderDetail();
-          await loadDetail(false);
+      const revision = status.revisions.annotation;
+      if (force || revision !== lastRevision || Date.now() - optionsAt >= 30000) {
+        const [candidateResult, list, freshOptions] = await Promise.all([
+          session.api("/api/annotations/candidates"),
+          session.api("/api/annotations"),
+          session.api("/api/annotations/options"),
+        ]);
+        if (ui !== session || $("server-robot-type").value !== scope) return;
+        const wasAvailable = backendAvailable();
+        options = freshOptions || options;
+        optionsAt = Date.now();
+        candidates = candidateResult.datasets || [];
+        rows = list || [];
+        if (!backendAvailable()) {
+          showUnavailable(
+            engineConfig().reason || "当前标注引擎不可用",
+          );
         } else {
-          selectedId = null;
+          applyOptions(!wasAvailable);
+        }
+        renderDatasetOptions();
+        renderList();
+        $("nav-annotation-count").textContent = String(activeCount());
+        if (selectedId) {
+          const row = rows.find((item) => item.id === selectedId);
+          if (row) {
+            detailRow = row;
+            renderDetail();
+            await loadDetail(false);
+          } else {
+            selectedId = null;
+            detailRow = null;
+            $("annotation-detail-panel").hidden = true;
+          }
+        } else {
           detailRow = null;
-          $("annotation-detail-panel").hidden = true;
         }
       }
+      if (ui !== session || $("server-robot-type").value !== scope) return;
+      if (selectedId && (force || lastRevision !== revision || ACTIVE.has(detailRow?.state))) await loadDetail(false);
+      lastRevision = revision;
     } catch (error) {
       if (visible) ui.notice(error.message, true);
     } finally {
@@ -680,9 +896,9 @@
               .join("");
             return `<tr>
               <td><strong class="task-name">${esc(row.dataset_name)}</strong><span class="sub">${esc(row.id.slice(0, 12))} · ${time(row.created_at)}</span><span class="sub">${esc(row.robot_type || "未知机器人")} · ${esc(row.rig || "")}</span></td>
-              <td>${esc(row.model || "—")}<span class="sub">${esc(row.note ? row.note.slice(0, 48) : "无额外说明")}</span></td>
+              <td>${esc(backendLabel(row))} · ${esc(row.model || "—")}<span class="sub">${esc(row.note ? row.note.slice(0, 48) : "无额外说明")}</span></td>
               <td>${esc(progress)}<span class="sub">${esc(row.stage || "")}</span><div class="progress"><span data-annotation-width="${percent}"></span></div></td>
-              <td>${money(row.cost_usd)}<span class="sub">${row.cap_usd == null ? "不限额" : `上限 ${money(row.cap_usd)}`}</span></td>
+              <td>${row.engine === "flora" ? "本地" : row.backend === "codex" ? "未知" : money(row.cost_usd)}<span class="sub">${row.engine === "flora" ? "无模型 API 费用" : row.backend === "codex" ? "实际金额未知" : row.cap_usd == null ? "不限额" : `上限 ${money(row.cap_usd)}`}</span></td>
               <td>${stateBadge(row.state)}${row.error ? `<span class="sub job-error">${esc(row.error.slice(0, 120))}</span>` : ""}</td>
               <td><div class="action-row">${actions}</div></td>
             </tr>`;
@@ -727,11 +943,12 @@
     const percent = total ? Math.min(100, Math.round((100 * done) / total)) : 0;
     const actions = [
       `<button class="secondary" type="button" data-annotation-reload>刷新</button>`,
+      row.task_template && row.episodes_done ? `<button class="primary" type="button" data-annotation-workbench="${esc(row.id)}">在数据预览中编辑标注</button>` : "",
       ACTIVE.has(row.state)
         ? `<button class="danger" type="button" data-annotation-cancel="${esc(row.id)}" ${row.cancel_requested ? "disabled" : ""}>${row.cancel_requested ? "正在取消" : "取消任务"}</button>`
         : "",
-      RESUMABLE.has(row.state)
-        ? `<button class="secondary" type="button" data-annotation-resume="${esc(row.id)}">续跑未完成 Episode</button>`
+      (RESUMABLE.has(row.state) || (row.state === "COMPLETED" && ["trial","selection"].includes(row.run_scope)))
+        ? `<button class="secondary" type="button" data-annotation-resume="${esc(row.id)}">${row.state === "COMPLETED" ? "明确继续全量 / 复用成功结果" : options?.unlimited ? "续跑未完成请求" : "续跑未完成请求 / 调整预算"}</button>`
         : "",
       row.episodes_done || row.episode_count
         ? `<a class="secondary" href="/api/annotations/${esc(row.id)}/export" download>导出完整结果</a>`
@@ -746,16 +963,18 @@
       <div class="annotation-summary">
         <div><span class="small muted">状态</span><div>${stateBadge(row.state)} ${esc(row.stage || "")}</div></div>
         <div><span class="small muted">进度</span><div>${done} / ${total || "?"} Episodes</div><div class="progress"><span data-annotation-width="${percent}"></span></div></div>
-        <div><span class="small muted">已结算费用</span><div>${money(row.cost_usd)} / ${row.cap_usd == null ? "不限额" : `上限 ${money(row.cap_usd)}`}</div><span class="sub">${row.cost_complete ? "费用完整" : "费用仍在结算或为估算"} · 预留 ${money(row.reserved_cost_usd)}</span></div>
+        <div><span class="small muted">${row.engine === "flora" ? "执行费用" : "已结算费用"}</span><div>${row.engine === "flora" ? "本地推理" : row.backend === "codex" ? "实际金额未知" : `${money(row.cost_usd)} / ${row.cap_usd == null ? "不限额" : `上限 ${money(row.cap_usd)}`}`}</div><span class="sub">${row.engine === "flora" ? "无模型 API 费用" : row.backend === "codex" ? `CLI 调用 ${esc(row.cli_call_count || 0)} · token 用量完整记录` : `${row.cost_complete ? "费用完整" : "费用仍在结算或为估算"} · 预留 ${money(row.reserved_cost_usd)}`}</span></div>
         <div><span class="small muted">Episode 失败</span><div>${row.episodes_failed || 0}</div><span class="sub">退出码 ${esc(row.exit_code ?? "—")}</span></div>
       </div>
       <div class="annotation-meta small muted">
         <span>数据集：${esc(row.dataset_name)} · ${esc(row.robot_type || "未知机器人")} · rig ${esc(row.rig || "—")}</span>
-        <span>模型：${esc(row.model || "—")} · 并发 ${esc(row.concurrency ?? "—")} · 推理 ${esc(row.reasoning || "默认")} · 采样 ${esc(row.sample_fps || "默认")}</span>
-        <span>模板：${esc(row.task_template?.name || "自由分析")} ${row.task_template ? `· 模板库版本 ${esc(row.template_library_revision)} · AI 初稿待人工确认` : ""}</span>
+        <span>引擎：${esc(backendLabel(row))} · 模型 ${esc(row.model || "—")} · 并发 ${esc(row.concurrency ?? "—")} · 推理 ${esc(row.reasoning || "默认")} · 采样 ${esc(row.sample_fps || "默认")} Hz</span>
+        ${row.backend === "codex" ? `<span>CLI 调用 ${esc(row.cli_call_count || 0)} · 输入 ${esc(row.cli_usage?.input_tokens || 0)} / 输出 ${esc(row.cli_usage?.output_tokens || 0)} tokens · 实际金额未知</span>` : ""}
+        <span>${row.engine === "flora" ? "Flora 首期输出按时间分段的字幕，不使用共享模板。" : `模板：${esc(row.task_template?.name || "自由分析")} ${row.task_template ? `· 模板库版本 ${esc(row.template_library_revision)} · AI 初稿待人工确认` : ""}`}</span>
         <span>路径：${esc(row.dataset_path || "—")}</span>
         <span>创建 ${time(row.created_at)} · 开始 ${time(row.started_at)} · 结束 ${time(row.finished_at)}</span>
       </div>
+      ${row.backend === "codex" && row.cli_calls?.length ? `<details><summary>CLI 调用回执（最近 ${Math.min(20, row.cli_calls.length)} 条，完整记录见导出）</summary><div class="table-wrap"><table><thead><tr><th>调用 ID / CLI 会话</th><th>状态</th><th>图像</th><th>用量 / 金额</th></tr></thead><tbody>${row.cli_calls.slice(-20).map(call => `<tr><td>${esc(call.id)}<span class="sub">${esc(call.thread_id || "尚无会话回执")}</span></td><td>${esc(call.status)}<span class="sub">${esc(call.error || "")}</span></td><td>${esc(call.images)}</td><td>输入 ${esc(call.usage?.input_tokens ?? "未知")} / 输出 ${esc(call.usage?.output_tokens ?? "未知")}<span class="sub">实际金额未知</span></td></tr>`).join("")}</tbody></table></div></details>` : ""}
       ${row.note ? `<p class="annotation-note small"><strong>任务说明：</strong>${esc(row.note)}</p>` : ""}
       ${row.error ? `<p class="warning annotation-error">${esc(row.error)}</p>` : ""}
       <div class="action-row annotation-actions">${actions}</div>
@@ -955,28 +1174,43 @@
   function renderEpisodes() {
     const body = $("annotation-episode-list");
     const count = episodes.length;
+    const engine = detailRow?.engine || "argus";
+    const isFlora = engine === "flora";
     $("annotation-episode-count").textContent = count ? `${count} 个 Episode` : "尚无结果";
     if (!count) {
-      body.innerHTML = '<tr><td colspan="6" class="empty">Argus 尚未生成可读取的 Episode 标注。运行中可稍后刷新。</td></tr>';
+      body.innerHTML = `<tr><td colspan="6" class="empty">${esc(engineLabel(engine))} 尚未生成可读取的 Episode 标注。运行中可稍后刷新。</td></tr>`;
       return;
     }
     body.innerHTML = episodes
       .map((item) => {
+        const segments = Array.isArray(item.segments) ? item.segments : [];
+        const captions = segments
+          .map((segment) => String(segment?.caption || "").trim())
+          .filter(Boolean);
         const outcome =
           item.outcome ||
           (item.completed === true ? "success" : item.completed === false ? "failure" : "");
-        const completion = outcome
-          ? (OUTCOME_LABELS[outcome] || outcome) +
-            (item.failure_kind ? ` · ${esc(item.failure_kind)}` : "")
-          : "—";
+        const completion = isFlora
+          ? (item.completed
+              ? "全部 Segment 已生成"
+              : item.labels_available
+                ? "部分 Segment 未完成"
+                : "字幕生成失败")
+          : outcome
+            ? (OUTCOME_LABELS[outcome] || outcome) +
+              (item.failure_kind ? ` · ${esc(item.failure_kind)}` : "")
+            : "—";
         const labels = item.labels_available
           ? "可用"
-          : `<span class="job-error">${esc(item.label_failure?.why || "标注失败")}</span>`;
+          : `<span class="job-error">${esc(item.label_failure?.why || item.label_failure?.status || "标注失败")}</span>`;
+        const prompt = isFlora
+          ? captions.slice(0, 2).join(" · ") || "—"
+          : item.prompt || "—";
         return `<tr>
           <td><strong class="task-name">${esc(item.episode_id || item.id)}</strong><span class="sub">${esc(item.id)} · ${esc(item.duration_s ? Number(item.duration_s).toFixed(1) + " 秒" : "时长未知")}</span></td>
-          <td>${esc(item.prompt || "—")}</td>
+          <td>${esc(prompt)}</td>
           <td>${esc(completion)}</td>
-          <td>${esc(item.events || 0)} 事件<span class="sub">${esc(item.key_events || 0)} 关键动作 · ${esc(item.state_changes || 0)} 状态变化</span></td>
+          <td>${esc(isFlora ? segments.length : item.events || 0)} ${isFlora ? "Segment" : "事件"}<span class="sub">${isFlora ? `${esc(captions.length)} 条已生成字幕` : `${esc(item.key_events || 0)} 关键动作 · ${esc(item.state_changes || 0)} 状态变化`}</span></td>
           <td>${esc(item.model || "—")}</td>
           <td>${labels}<div class="action-row">${item.labels_available ? `<button class="secondary" type="button" data-annotation-episode="${esc(item.id)}">查看预览</button>` : ""}<button class="text-button" type="button" data-annotation-episode-json="${esc(item.id)}">原始结果</button></div></td>
         </tr>`;
@@ -1017,6 +1251,9 @@
     for (const row of viewerRows("event_labels")) {
       values.push(number(row.t_s ?? row.start_s, 0), number(row.end_s, 0));
     }
+    for (const row of viewerRows("segments")) {
+      values.push(number(row.start_s, 0), number(row.end_s, 0));
+    }
     for (const row of [...viewerRows("key_events"), ...viewerRows("state_changes")]) {
       values.push(number(row.t_s, 0));
     }
@@ -1026,7 +1263,10 @@
 
   function viewerEvents() {
     const duration = viewerDuration();
-    const rows = viewerRows("event_labels").map((row) => {
+    const source = viewerRows("event_labels").length
+      ? viewerRows("event_labels")
+      : viewerRows("segments");
+    const rows = source.map((row) => {
       const start = Math.max(0, number(row.t_s ?? row.start_s, 0));
       const end = number(row.end_s, 0);
       return { ...row, start, end: end > start ? end : null };
@@ -1054,9 +1294,21 @@
     const completion = viewerCompletion();
     const outcome = viewerOutcome();
     const model = viewerData._meta?.model || viewerData.model || "—";
-    const prompt = viewerData.episode_prompt || viewerData.labels?.task_summary || "未记录任务描述";
+    const isFlora = detailRow?.engine === "flora";
+    const captionPrompt = viewerRows("segments")
+      .map((row) => String(row.caption || "").trim())
+      .filter(Boolean)
+      .slice(0, 3)
+      .join(" · ");
+    const prompt =
+      viewerData.episode_prompt ||
+      viewerData.labels?.task_summary ||
+      captionPrompt ||
+      "未记录任务描述";
     $("annotation-viewer-title").textContent = `Episode ${viewerEpisode} 可视化`;
-    $("annotation-viewer-meta").textContent = `${seconds(duration)} · ${OUTCOME_LABELS[outcome] || "未判断"} · ${model}`;
+    $("annotation-viewer-meta").textContent = isFlora
+      ? `${seconds(duration)} · ${viewerData.completed ? "全部字幕已完成" : "部分字幕未完成"} · ${model}`
+      : `${seconds(duration)} · ${OUTCOME_LABELS[outcome] || "未判断"} · ${model}`;
 
     const percent = (value) => Math.min(100, Math.max(0, (100 * number(value, 0)) / duration));
     const video = viewerClips.length
@@ -1075,7 +1327,7 @@
         const target = [event.object, event.carry_phase].filter(Boolean).join(" · ");
         return `<button type="button" class="viewer-event" data-viewer-seek="${event.start}" data-viewer-start="${event.start}" data-viewer-end="${event.end}">
           <span class="viewer-event-time">${seconds(event.start)}</span>
-          <span class="viewer-event-body"><strong>${esc(event.verb_class || "未描述动作")}</strong>${target ? `<span class="sub">${esc(target)}</span>` : ""}${viewerData.task_document ? `<span class="sub">${esc(templateValues(event.values, "attempt"))}</span>` : ""}</span>
+          <span class="viewer-event-body"><strong>${esc(event.caption || event.verb_class || "未描述动作")}</strong>${target ? `<span class="sub">${esc(target)}</span>` : ""}${viewerData.task_document ? `<span class="sub">${esc([event.outcome && ({success:"成功",failure:"失败",unknown:"无法判断"})[event.outcome], templateValues(event.values, "attempt"), event.description, event.note].filter(Boolean).join(" · "))}</span>` : ""}</span>
           <span class="viewer-event-tag">${esc([arm, event.contribution].filter(Boolean).join(" · "))}</span>
         </button>`;
       })
@@ -1101,8 +1353,8 @@
       : "";
 
     body.innerHTML = `
-      <p class="viewer-prompt"><strong>任务：</strong>${esc(prompt)}</p>
-      ${viewerData.task_document ? `<p class="small"><strong>模板初稿：${esc(viewerData.task_document.templateSnapshot.name)}</strong> · ${viewerData.task_document.attempts.length} 次尝试 · ${viewerData.task_document.nullSegments.length} 段 NULL · ${viewerData.task_document.frames.length} 条单帧标注<br>${esc(templateValues(viewerData.task_document.values, "episode"))}<br><span class="muted">生成 Subtask 数据集后，可在标注工作区逐项检查、修改和保存。</span></p>` : ""}
+      <p class="viewer-prompt"><strong>${viewerData.task_document ? "模板标注草稿" : "自由分析 · 任务摘要"}：</strong>${esc(prompt)}</p>
+      ${viewerData.task_document ? `<p class="small"><strong>模板初稿：${esc(viewerData.task_document.templateSnapshot.name)}</strong> · ${viewerData.task_document.attempts.length} 次尝试 · ${(viewerData.task_document.version === 2 ? viewerData.task_document.segments.filter(s => s.label === "NULL").length : (viewerData.task_document.nullSegments || []).length)} 段 NULL · ${viewerData.task_document.frames.length} 条单帧标注${viewerData.task_document.version === 2 ? ` · UNKNOWN ${viewerData.task_document.segments.filter(s => s.label === "UNKNOWN").length} 段 · 模板外 ${viewerData.task_document.segments.filter(s => s.label === "OUT_OF_TEMPLATE").length} 段` : ""}<br>${esc(templateValues(viewerData.task_document.values, "episode"))}<br><span class="muted">可直接发送独立候选到统一工作区检查、修改和保存，无需先复制数据集。</span></p>` : ""}
       ${(viewerData.template_warnings || []).map((warning) => `<p class="warning small">${esc(warning)}</p>`).join("")}
       <div class="viewer-stage">${video}</div>
       <div class="viewer-timeline" data-viewer-timeline role="slider" tabindex="0" aria-label="事件时间线">
@@ -1310,49 +1562,80 @@
   async function submit(event) {
     event.preventDefault();
     if (submitting) return;
+    const engine = selectedEngine();
+    if (!engineConfig(engine).available) {
+      ui.notice(`${engineLabel(engine)}尚未就绪，请检查部署配置。`, true);
+      return;
+    }
     const jobId = $("annotation-dataset").value;
     if (!jobId) {
       ui.notice("请先选择数据集。", true);
       return;
     }
-    if (canFetchModels() && modelFetchedFor !== modelSignature()) {
+    if (engine === "argus" && canFetchModels() && modelFetchedFor !== modelSignature()) {
       // Do not submit a model from a previous gateway or a stale field value.
       await fetchModels(false);
     }
-    if (!$("annotation-model").value) {
+    if (engine === "argus" && !$("annotation-model").value) {
       ui.notice("请先获取并选择标注模型。", true);
       return;
     }
-    const sample = $("annotation-sample-fps").value;
-    const sampleFps = sample === "" ? null : Number(sample);
-    const baseUrl = $("annotation-base-url").value.trim();
-    const apiKey = $("annotation-api-key").value.trim();
-    const body = {
-      job_id: jobId,
-      template_id: $("annotation-template").value || null,
-      template_revision: $("annotation-template").value ? templateLibrary.revision : null,
-      model: $("annotation-model").value,
-      cap_usd: options?.unlimited ? null : Number($("annotation-cap").value),
-      concurrency: Number($("annotation-concurrency").value),
-      reasoning: $("annotation-reasoning").value || null,
-      inspection: $("annotation-inspection").value,
-      sample_fps: sampleFps && sampleFps > 0 ? sampleFps : null,
-      field_dictionary: $("annotation-field-dictionary").checked,
-      max_tokens: Number($("annotation-max-tokens").value),
-      note: $("annotation-note").value.trim() || null,
-      base_url: baseUrl || null,
-      api_key: apiKey || null,
-    };
+    const body = { job_id: jobId, engine };
+    const note = $("annotation-note").value.trim();
+    if (note) body.note = note;
+    body.backend = "argus";
+    const scope = isFlora() ? "full" : $("annotation-scope").value;
+    const selectedEpisodes = scope === "full" ? null : [...new Set($("annotation-selected-episodes").value.split(/[,，\s]+/).filter(Boolean).map(Number))];
+    if (scope !== "full" && (!selectedEpisodes.length || selectedEpisodes.some(n => !Number.isInteger(n) || n < 0) || (scope === "trial" && selectedEpisodes.length > 5))) {
+      ui.notice("请明确选择有效来源 Episode 编号；试跑选择一至五条，不会自动全量。", true); return;
+    }
+    Object.assign(body, {
+      run_scope: scope,
+      episodes: selectedEpisodes,
+      boundary_target_s: Number($("annotation-boundary-target").value),
+      boundary_window_s: Number($("annotation-boundary-window").value),
+    });
+    if (!isFlora()) {
+      const sample = $("annotation-sample-fps").value;
+      const sampleFps = sample === "" ? null : Number(sample);
+      Object.assign(body, {
+        template_id: $("annotation-template").value || null,
+        template_revision: $("annotation-template").value ? templateLibrary.revision : null,
+        model: $("annotation-model").value,
+        concurrency: Number($("annotation-concurrency").value),
+        reasoning: $("annotation-reasoning").value || null,
+        sample_fps: sampleFps && sampleFps > 0 ? sampleFps : null,
+      });
+    }
+    if (engine === "argus") {
+      const baseUrl = $("annotation-base-url").value.trim();
+      const apiKey = $("annotation-api-key").value.trim();
+      Object.assign(body, {
+        cap_usd: options?.unlimited ? null : Number($("annotation-cap").value),
+        inspection: $("annotation-inspection").value,
+        field_dictionary: $("annotation-field-dictionary").checked,
+        max_tokens: Number($("annotation-max-tokens").value),
+        base_url: baseUrl || null,
+        api_key: apiKey || null,
+      });
+    }
     submitting = true;
     updateSubmit();
     try {
       const row = await ui.api("/api/annotations", "POST", body);
       // The key is not part of the task record; do not keep it in the page
       // either once the server has accepted the run.
-      $("annotation-api-key").value = "";
+      if (engine === "argus") $("annotation-api-key").value = "";
       updateModelControls();
       selectedId = row.id;
-      ui.notice(`已提交「${row.dataset_name}」自动标注：${row.model}，${row.cap_usd == null ? "费用不限额" : `费用上限 ${money(row.cap_usd)}`}。`);
+      ui.notice(
+        `已提交「${row.dataset_name}」${engineLabel(row.engine)}标注：${row.model}` +
+          (row.engine === "flora"
+            ? "，本地推理无模型 API 费用。"
+            : row.cap_usd == null
+              ? "，费用不限额。"
+              : `，费用上限 ${money(row.cap_usd)}。`),
+      );
       await refresh();
       selectAnnotation(row.id);
     } catch (error) {
@@ -1375,15 +1658,40 @@
     }
   }
 
-  function openResume(id) {
+  async function openResume(id) {
     const row = rows.find((item) => item.id === id) || detailRow;
     if (!row) return;
+    if ((row.engine || "argus") === "flora") {
+      try {
+        await ui.api(`/api/annotations/${id}/resume`, "POST", {});
+        ui.notice("已重新加入 Flora 本地标注队列，将跳过已完成的 Episode。");
+        await refresh();
+        if (selectedId === id) await loadDetail(true);
+      } catch (error) {
+        ui.notice(error.message, true);
+      }
+      return;
+    }
     resumeTarget = id;
-    const configured = Boolean(options?.api_key_configured);
+    $("annotation-continue-full").checked = row.state === "COMPLETED" && row.run_scope === "trial";
+    $("annotation-resume-cap").value = "";
+    $("annotation-resume-cap").disabled = Boolean(options?.unlimited);
+    $("annotation-resume-cap").closest("label").hidden = Boolean(options?.unlimited);
+    $("annotation-resume-cost").textContent = options?.unlimited
+      ? "模板任务会保留有效初稿，对不符合模板的模型回复重新请求；费用与用量继续记录，当前不限额。"
+      : "模板任务会保留有效初稿，对不符合模板的模型回复重新请求；重试费用计入本次预算。";
+    const cli = row.backend === "codex";
+    const configured = cli || Boolean(options?.api_key_configured);
+    ["annotation-resume-base-url", "annotation-resume-api-key"].forEach(id => {
+      $(id).hidden = cli; $(id).disabled = cli;
+      document.querySelector(`label[for="${id}"]`).hidden = cli;
+    });
     $("annotation-resume-base-url").value = row.base_url || "";
     $("annotation-resume-api-key").value = "";
     $("annotation-resume-api-key").required = !configured;
-    $("annotation-resume-hint").textContent = configured
+    $("annotation-resume-hint").textContent = cli
+      ? "沿用原 Codex 模型、提供方、模板与采样配置，并复用已成功结果。未知调用状态不会自动重新发送；费用仍为未知。"
+      : configured
       ? "服务器已配置默认模型密钥；API Key 可留空，也可为本次续跑填写专用密钥。"
       : "服务器未配置默认模型密钥，必须填写本次续跑的 API Key。";
     $("annotation-resume-dialog").showModal();
@@ -1401,7 +1709,8 @@
     if (!id) return;
     const baseUrl = $("annotation-resume-base-url").value.trim();
     const apiKey = $("annotation-resume-api-key").value.trim();
-    const body = {};
+    const body = { continue_full: $("annotation-continue-full").checked };
+    if ($("annotation-resume-cap").value) body.cap_usd = Number($("annotation-resume-cap").value);
     if (baseUrl) body.base_url = baseUrl;
     if (apiKey) body.api_key = apiKey;
     const button = $("annotation-resume-submit");
@@ -1421,21 +1730,13 @@
 
   function show() {
     visible = true;
-    void init();
-    void refresh();
-    if (!timer) {
-      timer = setInterval(() => {
-        if (visible && !document.hidden) void refresh();
-      }, 5000);
-    }
+    if (!options) void init();
   }
 
   function hide() {
     visible = false;
-    clearInterval(timer);
-    timer = null;
     $("annotation-viewer-video")?.pause();
   }
 
-  window.AnnotationUI = { configure, show, hide };
+  window.AnnotationUI = { configure, show, hide, acceptList, resetScope, update };
 })();

@@ -5,7 +5,26 @@ from fastapi.responses import FileResponse, HTMLResponse, RedirectResponse
 from starlette.middleware.gzip import GZipMiddleware
 
 ASSETS = Path(__file__).resolve().parents[1] / "web"
-BASE_ASSETS = {"app.js", "annotations.js", "clipboard.js", "style.css", "theme.js", "theme.css", "client-replay.js", "capture-service.js", "capture-telemetry.js", "preview-stream.js", "sonic-client.css", "sonic-client.js", "g1-onboard_collection.css", "g1-onboard_collection.js"}
+BASE_ASSETS = {
+    "app.js",
+    "annotations.js",
+    "bodypipeline-icon.png",
+    "bodypipeline-login-bg.svg",
+    "bodypipeline-mark.png",
+    "clipboard.js",
+    "dataset-label.js",
+    "style.css",
+    "theme.js",
+    "theme.css",
+    "client-replay.js",
+    "capture-service.js",
+    "capture-telemetry.js",
+    "preview-stream.js",
+    "sonic-client.css",
+    "sonic-client.js",
+    "g1-onboard_collection.css",
+    "g1-onboard_collection.js",
+}
 REPORT_ASSETS = {"report.js", "report.css"}
 
 
@@ -47,6 +66,7 @@ def themed_html(page: str) -> str:
 
 
 def mount_ui(app, *, report=False, replay=False, index_page=None):
+    page_assets = ASSETS / "client-pages" if replay else ASSETS
     @app.get("/")
     def index():
         if index_page is not None:
@@ -54,7 +74,7 @@ def mount_ui(app, *, report=False, replay=False, index_page=None):
                 index_page(),
                 headers={"Cache-Control": "no-store", "X-Accel-Buffering": "no"},
             )
-        return FileResponse(ASSETS / "index.html")
+        return FileResponse(page_assets / "index.html")
 
     if report:
 
@@ -77,4 +97,5 @@ def mount_ui(app, *, report=False, replay=False, index_page=None):
             from .core import DomainError
 
             raise DomainError("文件不存在", 404)
-        return FileResponse(ASSETS / name)
+        path = page_assets / name
+        return FileResponse(path if path.is_file() else ASSETS / name)

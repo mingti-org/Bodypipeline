@@ -18,6 +18,11 @@ import { useAnnotations } from "../context/annotations-context";
 import { useTime } from "../context/time-context";
 
 type FrameRange = { start: number; end: number };
+type UniformPreview = {
+  valid: boolean; generation: string; frames_removed: number; frames_kept: number; episode_count: number; fps: number;
+  resolved: { head?: number; tail?: number; start?: number; stop?: number };
+  episodes: { episode_index: number; frames: number; removed_frames: number; keep_frames: number; error: string | null }[];
+};
 
 type TrimJob = {
   id: string;
@@ -131,6 +136,25 @@ export function ManualTrimPanel() {
   const repoId = ident.repoId || "";
   const managed = repoId.startsWith("bp/");
   const datasetId = managed ? repoId.slice(3) : "";
+  const [scope, setScope] = useState<"episode" | "dataset">("episode");
+  const [mode, setMode] = useState<"edges" | "interval">("edges");
+  const [unit, setUnit] = useState<"frames" | "seconds">("frames");
+  const [first, setFirst] = useState("0");
+  const [second, setSecond] = useState("0");
+  const [copy, setCopy] = useState(false);
+  const [preflight, setPreflight] = useState<UniformPreview | null>(null);
+  const [checking, setChecking] = useState(false);
+  const preflightSequence = useRef(0);
+  const storageEpisode = scope === "dataset" ? -1 : episodeId;
+  const uniform = mode === "edges"
+    ? { mode, unit, head: Number(first), tail: Number(second) }
+    : { mode, unit, start: Number(first), stop: Number(second) };
+
+  useEffect(() => {
+    preflightSequence.current += 1;
+    setPreflight(null);
+    setChecking(false);
+  }, [datasetId, scope, mode, unit, first, second]);
 
   const frames = frameTimestamps.length > 0 ? frameTimestamps.length : 0;
   const fps = useMemo(() => {
@@ -148,7 +172,7 @@ export function ManualTrimPanel() {
   const [job, setJob] = useState<TrimJob | null>(null);
   const [jobKey, setJobKey] = useState("");
   const currentKey =
-    datasetId && episodeId != null ? jobStorageKey(datasetId, episodeId) : "";
+    datasetId && storageEpisode != null ? jobStorageKey(datasetId, storageEpisode) : "";
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState("");
   const trackRef = useRef<HTMLDivElement | null>(null);
@@ -186,22 +210,22 @@ export function ManualTrimPanel() {
     setDraft(null);
     setSelected(null);
     setError("");
-    if (datasetId && episodeId != null) {
-      setJobKey(jobStorageKey(datasetId, episodeId));
-      setJob(readStoredJob(datasetId, episodeId));
+    if (datasetId && storageEpisode != null) {
+      setJobKey(jobStorageKey(datasetId, storageEpisode));
+      setJob(readStoredJob(datasetId, storageEpisode));
     } else {
       setJobKey("");
       setJob(null);
     }
-  }, [repoId, episodeId, datasetId]);
+  }, [repoId, storageEpisode, datasetId]);
 
   // Persist only once the state belongs to the episode currently on screen;
   // otherwise a render triggered by an episode switch could write the old job
   // into the new episode's slot.
   useEffect(() => {
     if (!job || !jobKey || jobKey !== currentKey || !datasetId || episodeId == null) return;
-    writeStoredJob(datasetId, episodeId, job);
-  }, [job, jobKey, currentKey, datasetId, episodeId]);
+    writeStoredJob(datasetId, storageEpisode ?? episodeId, job);
+  }, [job, jobKey, currentKey, datasetId, episodeId, storageEpisode]);
 
   useEffect(() => {
     if (!job || TERMINAL.has(job.state) || !datasetId || episodeId == null) return;
@@ -215,7 +239,7 @@ export function ManualTrimPanel() {
         );
         if (response.status === 404) {
           if (active) {
-            writeStoredJob(datasetId, episodeId, null);
+            writeStoredJob(datasetId, storageEpisode ?? episodeId, null);
             setJob(null);
           }
           return;
@@ -231,7 +255,7 @@ export function ManualTrimPanel() {
       active = false;
       window.clearTimeout(timer);
     };
-  }, [job, datasetId, episodeId]);
+  }, [job, datasetId, episodeId, storageEpisode]);
 
   // An in-place trim rewrites the dataset behind the same preview URL, but the
   // viewer already loaded the old timestamps and videos. Reload once after a
@@ -320,13 +344,33 @@ export function ManualTrimPanel() {
     });
   };
 
+  const checkUniform = async () => {
+    const sequence = ++preflightSequence.current;
+    setChecking(true); setError(""); setPreflight(null);
+    try {
+      if (!first.trim() || !second.trim() || !Number.isFinite(Number(first)) || !Number.isFinite(Number(second))) throw new Error("请填写有效的裁剪长度");
+      const response = await fetch(`/api/manual-trims/${encodeURIComponent(datasetId)}/preflight`, {
+        method: "POST", credentials: "same-origin", headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ scope: "dataset", uniform }),
+      });
+      const result = await response.json();
+      if (!response.ok) throw new Error(typeof result.detail === "string" ? result.detail : "预检失败，请检查输入");
+      if (sequence === preflightSequence.current) setPreflight(result);
+    } catch (reason) {
+      if (sequence === preflightSequence.current) setError(reason instanceof Error ? reason.message : String(reason));
+    } finally {
+      if (sequence === preflightSequence.current) setChecking(false);
+    }
+  };
+
   const submit = async () => {
     if (!managed || !datasetId || episodeId == null || submitting) return;
-    if (ranges.length === 0) {
+    if (scope === "dataset" && !preflight?.valid) return;
+    if (scope === "episode" && ranges.length === 0) {
       setError("请先在时间轴上拖选要删除的时间段");
       return;
     }
-    if (keptFrames < 1) {
+    if (scope === "episode" && keptFrames < 1) {
       setError("不能删除整个 Episode，请至少保留一帧");
       return;
     }
@@ -340,20 +384,22 @@ export function ManualTrimPanel() {
           credentials: "same-origin",
           headers: { "Content-Type": "application/json" },
           body: JSON.stringify({
-            episode_index: episodeId,
-            remove_ranges: ranges.map((range) => [range.start, range.end]),
+            ...(scope === "dataset"
+              ? { scope, uniform, generation: preflight?.generation, ...(copy ? { name: `${datasetId} · 统一裁剪副本` } : {}) }
+              : { episode_index: episodeId, remove_ranges: ranges.map((range) => [range.start, range.end]) }),
             run_doctor: false,
-            in_place: true,
+            in_place: scope === "dataset" ? !copy : true,
           }),
         },
       );
       const payload = await response.json().catch(() => ({}));
-      if (!response.ok) throw new Error(payload?.detail || "提交裁剪失败");
+      if (!response.ok) { setPreflight(null); throw new Error(typeof payload?.detail === "string" ? payload.detail : "提交裁剪失败"); }
       const submitted = payload as TrimJob;
       watchedRef.current.add(submitted.id);
       setJob(submitted);
       setJobKey(currentKey);
       setRanges([]);
+      setPreflight(null);
       setSelected(null);
     } catch (reason) {
       setError(reason instanceof Error ? reason.message : String(reason));
@@ -394,7 +440,7 @@ export function ManualTrimPanel() {
 
   if (!managed || episodeId == null) return null;
 
-  const busy = submitting || (job != null && !TERMINAL.has(job.state));
+  const busy = submitting || checking || (job != null && !TERMINAL.has(job.state));
   const finished = job != null && TERMINAL.has(job.state) && !!job.dataset_ready;
 
   return (
@@ -403,17 +449,43 @@ export function ManualTrimPanel() {
         <div>
           <strong>手动裁剪时间段</strong>
           <span className="bp-trim-sub">
-            Episode {episodeId} · {frameCount} 帧 · 直接修改当前数据集，保留片段前后直接相连
+            {scope === "episode" ? `Episode ${episodeId} · ${frameCount} 帧` : "整个数据集 · 对每条 Episode 应用相同裁剪规则"} · 保留片段前后直接相连
           </span>
           <span className="bp-trim-sub">
-            删除会替换当前数据集；裁剪前的版本会在任务目录保留备份。
+            裁剪同步更新全部相机与逐帧数据。更新原数据集时保留备份；原质量报告需重新运行。
           </span>
         </div>
-        <span className="bp-trim-count">
+        {scope === "episode" && <span className="bp-trim-count">
           删除 {removedFrames} 帧 / 保留 {keptFrames} 帧
-        </span>
+        </span>}
       </div>
 
+      <div className="bp-uniform-scope" role="group" aria-label="裁剪范围">
+        <button type="button" disabled={busy} aria-pressed={scope === "episode"} onClick={() => setScope("episode")}>当前 Episode</button>
+        <button type="button" disabled={busy} aria-pressed={scope === "dataset"} onClick={() => setScope("dataset")}>整个数据集</button>
+      </div>
+      {scope === "dataset" && <div className="bp-uniform-panel">
+        <div className="bp-uniform-fields">
+          <label>裁剪方式<select disabled={busy} value={mode} onChange={e => setMode(e.target.value as typeof mode)}><option value="edges">统一删除首尾</option><option value="interval">统一删除指定区间</option></select></label>
+          <label>单位<select disabled={busy} value={unit} onChange={e => setUnit(e.target.value as typeof unit)}><option value="frames">帧</option><option value="seconds">秒</option></select></label>
+          <label>{mode === "edges" ? "开头删除" : "删除起点"}<input disabled={busy} type="number" min="0" step={unit === "frames" ? "1" : "0.01"} value={first} onChange={e => setFirst(e.target.value)} /></label>
+          <label>{mode === "edges" ? "末尾删除" : "删除终点（不含）"}<input disabled={busy} type="number" min="0" step={unit === "frames" ? "1" : "0.01"} value={second} onChange={e => setSecond(e.target.value)} /></label>
+        </div>
+        <p className="bp-trim-sub">每条删除相同长度，保留后的总长度可以不同。秒按数据集 FPS 四舍五入到帧；任何一条越界或被裁空都会阻止提交。</p>
+        <label className="bp-uniform-copy"><input type="checkbox" disabled={busy} checked={copy} onChange={e => setCopy(e.target.checked)} />生成独立裁剪副本</label>
+        <div className="bp-trim-actions">
+          <button type="button" className="secondary" disabled={busy} onClick={checkUniform}>{checking ? "正在预检全部 Episode…" : "预检整个数据集"}</button>
+          <button type="button" className="primary" disabled={busy || !preflight?.valid} onClick={submit}>{submitting ? "正在提交…" : copy ? "统一裁剪并生成副本" : "统一裁剪并更新原数据集"}</button>
+        </div>
+        {preflight && <div className="bp-uniform-preview">
+          <strong>{preflight.valid ? "预检通过" : "存在不可裁剪的 Episode，已阻止提交"} · 共 {preflight.episode_count} 条</strong>
+          {preflight.valid && <p>总计删除 {preflight.frames_removed} 帧 · 保留 {preflight.frames_kept} 帧</p>}
+          <p className="bp-trim-sub">{mode === "edges" ? `每条开头删除 ${preflight.resolved.head} 帧，末尾删除 ${preflight.resolved.tail} 帧` : `每条删除帧区间 [${preflight.resolved.start}, ${preflight.resolved.stop})`} · {preflight.fps} FPS</p>
+          <div className="bp-uniform-table"><table><thead><tr><th>Episode</th><th>原始帧</th><th>删除帧</th><th>剩余帧</th><th>检查结果</th></tr></thead><tbody>{preflight.episodes.map(row => <tr key={row.episode_index}><td>{row.episode_index}</td><td>{row.frames}</td><td>{row.error ? "—" : row.removed_frames}</td><td>{row.error ? "—" : row.keep_frames}</td><td className={row.error ? "bp-trim-error" : ""}>{row.error || "可裁剪"}</td></tr>)}</tbody></table></div>
+        </div>}
+      </div>}
+
+      {scope === "episode" && <>
       <div
         ref={trackRef}
         className="bp-trim-track"
@@ -490,8 +562,6 @@ export function ManualTrimPanel() {
         </ul>
       )}
 
-      {error && <p className="bp-trim-error" role="alert">{error}</p>}
-
       <div className="bp-trim-actions">
         <button
           type="button"
@@ -505,6 +575,8 @@ export function ManualTrimPanel() {
           {submitting ? "正在提交…" : "删除所选片段并更新原数据集"}
         </button>
       </div>
+      </>}
+      {error && <p className="bp-trim-error" role="alert">{error}</p>}
 
       {job && (
         <div className={`bp-trim-status is-${job.state.toLowerCase()}`}>

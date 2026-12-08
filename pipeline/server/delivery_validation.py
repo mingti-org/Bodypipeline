@@ -89,9 +89,13 @@ def header(batch, source, settings):
         identity(value, "episode_id")
     if len(set(ids)) != len(ids):
         raise DomainError("批次包含重复 episode_id", 422)
-    if data.get("supersedes_delivery_id") is not None:
-        # No automatic retirement/replacement: this needs explicit operator approval.
-        raise DomainError("替代批次需人工审核，暂不自动登记", 409)
+    supersedes = data.get("supersedes_delivery_id")
+    if supersedes is not None:
+        identity(supersedes, "supersedes_delivery_id")
+        if not settings.delivery_accept_supersedes:
+            # No automatic retirement/replacement: explicit operator approval is
+            # required for the whole trusted source.
+            raise DomainError("替代批次需人工审核，暂不自动登记", 409)
     try:
         created = datetime.fromisoformat(data["created_at"].replace("Z", "+00:00"))
         if created.utcoffset() is None or created.utcoffset().total_seconds() != 0:

@@ -18,12 +18,14 @@ import hashlib
 import json
 import os
 import shutil
+import subprocess
 import time
 import uuid
 from pathlib import Path
 
 from pipeline.shared.collections import dataset_name
 from pipeline.shared.core import DomainError, atomic_json, digest, executable_path, now
+from pipeline.shared.identity import Principal, public_execution_record
 
 from . import static_intervals
 from .datasets import DATA_READY_STATES, TARGET_FORMATS, dataset_for_job
@@ -209,9 +211,12 @@ class TrimRunner:
         if row.get("entries"):
             raise DomainError("来源存在回收站 Episode，请先还原或永久清理再裁剪")
 
-    def _describe(self, job) -> dict:
-        source = dataset_for_job(self.settings, job)
-        info = _read_json(source / "meta/info.json")
+    def _describe(self, job, metadata=None) -> dict:
+        if metadata is None:
+            source = dataset_for_job(self.settings, job)
+            info = _read_json(source / "meta/info.json")
+        else:
+            source, info = metadata(job)
         version = info.get("codebase_version")
         if version not in TARGET_FORMATS:
             raise ValueError("仅支持 LeRobot v2.1 / v3.0")
@@ -236,14 +241,14 @@ class TrimRunner:
         }
 
     # ------------------------------------------------------------- candidates
-    def candidates(self) -> list[dict]:
+    def candidates(self, jobs=None, metadata=None) -> list[dict]:
         rows = []
         try:
             self._tool()
             available_reason = ""
         except DomainError as exc:
             available_reason = exc.message
-        for job in self.store.all("job"):
+        for job in self.store.all("job") if jobs is None else jobs:
             if job["state"] not in DATA_READY_STATES and not job.get("dataset_ready"):
                 continue
             # An in-place trim shares the source path and is tracked on the
@@ -263,7 +268,7 @@ class TrimRunner:
                 "created_at": job.get("created_at"),
             }
             try:
-                described = self._describe(job)
+                described = self._describe(job, metadata=metadata)
                 if available_reason:
                     raise DomainError(available_reason, 503)
                 row.update(
@@ -325,7 +330,13 @@ class TrimRunner:
             "limit": limit,
         }
 
-    def enqueue_preview(self, job_id: str, overrides: dict | None = None) -> dict:
+    def enqueue_preview(
+        self,
+        job_id: str,
+        overrides: dict | None = None,
+        *,
+        principal: Principal | None = None,
+    ) -> dict:
         _, python = self._tool()
         overrides = {key: value for key, value in (overrides or {}).items() if value is not None}
         with self.lock:
@@ -343,6 +354,11 @@ class TrimRunner:
                     "source_snapshot": snapshot,
                     "policy": policy,
                     "algorithm": ALGORITHM,
+                    "submitted_by": (
+                        "service-account"
+                        if principal is None or principal.is_admin
+                        else principal.username
+                    ),
                 }
             )
             for row in self.store.all("trim_preview"):
@@ -369,6 +385,9 @@ class TrimRunner:
                 "source_snapshot": snapshot,
                 "policy": policy,
                 "python": python,
+                **public_execution_record(
+                    self.runner.submission_metadata(principal)
+                ),
             }
             self.store.put("trim_preview", row["id"], row)
             return row
@@ -403,12 +422,13 @@ class TrimRunner:
             if source_snapshot(source) != row["source_snapshot"]:
                 raise DomainError("来源数据集在提交后发生变化，请重新提交预览")
             source_job = self.store.get("job", row["job_id"])
-            work = (
-                storage_path(self.settings, source_job, "work", source_job["id"])
-                / "trim-previews"
-                / row["id"]
+            work = data_directory(
+                self.settings,
+                source_job,
+                "work",
+                f"{source_job['id']}/trim-previews/{row['id']}",
+                exist_ok=False,
             )
-            work.mkdir(parents=True, exist_ok=False)
             self._save_preview(row, work_path=str(work))
             spec_path = work / "trim-detect-spec.json"
             atomic_json(
@@ -419,6 +439,7 @@ class TrimRunner:
                     "policy": row["policy"],
                 },
             )
+            share_data_tree(work)
             code, output, err = self.runner.command(
                 [row["python"], str(Path(__file__).with_name("trim_worker.py")), str(spec_path)],
                 work,
@@ -514,6 +535,7 @@ class TrimRunner:
             detect_spec,
             {"mode": "detect", "source": str(dataset), "policy": policy},
         )
+        share_data_tree(preview_dir)
         self.runner.save(job, stage="检测首尾静止帧")
         code, output, err = self._detect_command(
             job,
@@ -600,6 +622,7 @@ class TrimRunner:
                 "episodes": plan["episodes"],
             },
         )
+        share_data_path(trim_spec)
         self.runner.save(job, stage="裁剪首尾静止帧与全部相机视频")
         code, report, err = self.runner.command(
             [python, str(Path(__file__).with_name("trim_worker.py")), str(trim_spec)],
@@ -675,6 +698,7 @@ class TrimRunner:
             detect_spec,
             {"mode": "detect-static", "source": str(dataset), "policy": policy},
         )
+        share_data_tree(preview_dir)
         self.runner.save(job, stage="检测静止帧")
         code, output, err = self._detect_command(
             job,
@@ -761,6 +785,7 @@ class TrimRunner:
                 "episodes": plan["episodes"],
             },
         )
+        share_data_path(trim_spec)
         self.runner.save(job, stage="删除静止帧与全部相机视频")
         code, report, err = self.runner.command(
             [python, str(Path(__file__).with_name("trim_worker.py")), str(trim_spec)],
@@ -823,14 +848,49 @@ class TrimRunner:
                 raise DomainError("删除区间不能重叠", 400)
         return ranges
 
+    def _uniform_preflight(self, source: Path, uniform: dict) -> dict:
+        _, python = self._tool()
+        try:
+            result = subprocess.run(
+                [python, str(Path(__file__).with_name("trim_worker.py")), "--uniform-preflight"],
+                input=json.dumps({"source": str(source), "uniform": uniform}),
+                capture_output=True, text=True, encoding="utf-8", timeout=120,
+                env=self.settings.tool_environment(),
+            )
+        except subprocess.TimeoutExpired as exc:
+            raise DomainError("统一裁剪预检超时，请稍后重试", 503) from exc
+        if result.returncode:
+            raise DomainError("统一裁剪预检失败：" + result.stderr[-2000:], 400)
+        try:
+            return json.loads(result.stdout)
+        except ValueError as exc:
+            raise DomainError("统一裁剪预检返回无效结果", 502) from exc
+
+    def preview_manual(self, source_job_id, uniform, *, principal=None) -> dict:
+        source_job = self.store.get("job", source_job_id)
+        source = dataset_for_job(self.settings, source_job).resolve()
+        self.runner.require_principal_path_access(principal, source, writable=False)
+        with self.lock, dataset_lock(self.store, self._key(source)):
+            self._describe(source_job)
+            before = source_snapshot(source)
+            result = self._uniform_preflight(source, uniform)
+            if source_snapshot(source) != before:
+                raise DomainError("预检期间数据集发生变化，请重新预检", 409)
+            return {**result, "generation": before["signature"]}
+
     def enqueue_manual(
         self,
         source_job_id: str,
-        episode_index: int,
+        episode_index: int | None,
         remove_ranges,
         name: str | None = None,
         run_doctor: bool = False,
         in_place: bool = True,
+        *,
+        principal: Principal | None = None,
+        scope: str = "episode",
+        uniform: dict | None = None,
+        generation: str | None = None,
     ) -> dict:
         """Create a manual range-trim job for one episode of a ready dataset.
 
@@ -843,21 +903,44 @@ class TrimRunner:
             raise DomainError("run_doctor 必须为布尔值", 400)
         if type(in_place) is not bool:
             raise DomainError("in_place 必须为布尔值", 400)
-        if (
+        if scope not in {"episode", "dataset"}:
+            raise DomainError("裁剪范围无效", 400)
+        if scope == "dataset" and (episode_index is not None or remove_ranges or uniform is None or not generation):
+            raise DomainError("整个数据集裁剪须提供统一规则和预检版本，不能混用单条区间", 400)
+        if scope == "episode" and (uniform is not None or generation is not None):
+            raise DomainError("当前 Episode 裁剪不能包含统一规则", 400)
+        if scope == "episode" and (
             isinstance(episode_index, bool)
             or not isinstance(episode_index, int)
             or episode_index < 0
         ):
             raise DomainError("episode_index 必须是非负整数", 400)
-        ranges = self._manual_ranges(remove_ranges)
-        self._tool()
-        with self.lock:
+        ranges = self._manual_ranges(remove_ranges) if scope == "episode" else []
+        metadata = self.runner.submission_metadata(principal)
+        submitter = metadata["submitted_as"]
+        initial_job = self.store.get("job", source_job_id)
+        initial_path = dataset_for_job(self.settings, initial_job).resolve()
+        with self.lock, dataset_lock(self.store, self._key(initial_path)):
             source_job = self.store.get("job", source_job_id)
+            source_path = dataset_for_job(self.settings, source_job).resolve()
+            self._instruction_apply_blocker(source_path)
+            self._tool()
             described = self._describe(source_job)
-            if episode_index >= int(described["episode_count"]):
+            if scope == "episode" and episode_index >= int(described["episode_count"]):
                 raise DomainError("Episode 序号超出来源数据集范围", 400)
             source_path = Path(described["dataset_path"])
             snapshot = source_snapshot(source_path)
+            uniform_preview = None
+            if scope == "dataset":
+                self.runner.require_principal_path_access(principal, source_path, writable=in_place)
+                if generation != snapshot["signature"]:
+                    raise DomainError("数据集已变化，请重新预检统一裁剪", 409)
+                uniform_preview = self._uniform_preflight(source_path, uniform)
+                if not uniform_preview["valid"]:
+                    invalid = [str(r["episode_index"]) for r in uniform_preview["episodes"] if r["error"]]
+                    raise DomainError("以下 Episode 会越界或裁空：" + ", ".join(invalid), 400)
+                if source_snapshot(source_path) != snapshot:
+                    raise DomainError("预检期间数据集发生变化，请重新预检", 409)
             if in_place:
                 from .datasets import require_mutable_dataset
 
@@ -879,22 +962,30 @@ class TrimRunner:
                 output_name = dataset_name(source_name)
             else:
                 output_name = dataset_name(f"{str(source_name)[:1980]}{MANUAL_SUFFIX}")
+            self.runner.require_principal_path_access(
+                principal,
+                source_path,
+                writable=in_place,
+            )
             key = "manual-trim:" + digest(
                 {
                     "source_job_id": source_job_id,
                     "episode_index": episode_index,
+                    "scope": scope,
+                    "uniform": uniform,
                     "remove_ranges": ranges,
                     "source_snapshot": snapshot,
                     "name": output_name,
                     "run_doctor": run_doctor,
                     "in_place": in_place,
                     "letools": self.settings.letools_bin,
+                    "submitted_by": submitter,
                 }
             )
             for row in self.store.all("job"):
                 if row.get("key") == key and row["state"] not in DEDUP_STATES:
                     return row
-            removed = sum(stop - start for start, stop in ranges)
+            removed = uniform_preview["frames_removed"] if uniform_preview else sum(stop - start for start, stop in ranges)
             job = {
                 "id": str(uuid.uuid4()),
                 "key": key,
@@ -907,6 +998,9 @@ class TrimRunner:
                 "target_format": described["source_format"],
                 "source_snapshot": snapshot,
                 "manual_episode": episode_index,
+                "manual_scope": scope,
+                "manual_uniform": uniform,
+                "manual_preflight": uniform_preview,
                 "manual_removed_ranges": ranges,
                 "manual_removed_frames": removed,
                 "manual_algorithm": MANUAL_ALGORITHM,
@@ -928,6 +1022,7 @@ class TrimRunner:
                 "source_count": described["episode_count"],
                 "episode_count": described["episode_count"],
                 "frame_count": max(0, int(described["frame_count"]) - removed),
+                **metadata,
             }
             for field in ("runtime_id", "provider", "profile", "profile_hash"):
                 if source_job.get(field) is not None:
@@ -940,6 +1035,24 @@ class TrimRunner:
             self.store.put("job", job["id"], job)
             return job
 
+    def _instruction_apply_blocker(self, source_path: Path) -> None:
+        target = source_path.resolve()
+        for row in self.store.all("instruction_apply"):
+            if row.get("state") not in ACTIVE:
+                continue
+            raw = row.get("dataset_path")
+            if not raw:
+                continue
+            try:
+                candidate = Path(raw).resolve()
+            except OSError:
+                continue
+            if candidate == target:
+                raise DomainError(
+                    "该数据集正在应用语言指令，请等待任务完成后再裁剪",
+                    409,
+                )
+
     # ------------------------------------------------------------------ enqueue
     def enqueue(
         self,
@@ -947,6 +1060,8 @@ class TrimRunner:
         preview_id: str,
         name: str | None = None,
         run_doctor: bool = True,
+        *,
+        principal: Principal | None = None,
     ) -> dict:
         if type(run_doctor) is not bool:
             raise DomainError("run_doctor 必须为布尔值", 400)
@@ -985,6 +1100,11 @@ class TrimRunner:
                     "name": output_name,
                     "run_doctor": run_doctor,
                     "letools": self.settings.letools_bin,
+                    "submitted_by": (
+                        "service-account"
+                        if principal is None or principal.is_admin
+                        else principal.username
+                    ),
                 }
             )
             for row in self.store.all("job"):
@@ -1021,6 +1141,7 @@ class TrimRunner:
                 "source_count": described["episode_count"],
                 "episode_count": kept,
                 "frame_count": int(summary["frames_kept"]),
+                **self.runner.submission_metadata(principal),
             }
             for field in ("runtime_id", "provider", "profile", "profile_hash"):
                 if source_job.get(field) is not None:
@@ -1211,6 +1332,12 @@ class TrimRunner:
         row["episode_count"] = info.get("total_episodes", row.get("episode_count"))
         row["dataset_ready"] = True
         row["dataset_path"] = str(dataset)
+        # A later queued trim may start after this dataset has been replaced.
+        # Record the exact published revision so it can safely rebase without
+        # accepting changes made outside BodyPipeline.
+        published_snapshot = source_snapshot(dataset)
+        row["published_dataset_snapshot"] = published_snapshot
+        job["published_dataset_snapshot"] = published_snapshot
         row["updated_at"] = now()
         history = row.get("manual_trim_history")
         if not isinstance(history, list):
@@ -1230,6 +1357,37 @@ class TrimRunner:
         row.pop("quality_gate", None)
         self.store.put("job", source_job_id, row)
 
+    @staticmethod
+    def _snapshot_matches(left: dict, right: dict) -> bool:
+        return (
+            left.get("signature") == right.get("signature")
+            and left.get("bytes") == right.get("bytes")
+        )
+
+    def _manual_start_snapshot(self, job, snapshot: dict) -> dict:
+        """Validate a queued trim against the latest trusted dataset revision."""
+
+        stored = job.get("source_snapshot") or {}
+        if self._snapshot_matches(snapshot, stored):
+            return snapshot
+        if job.get("in_place") and job.get("manual_scope") != "dataset":
+            try:
+                source_job = self.store.get("job", job["source_job_id"])
+            except DomainError as exc:
+                if exc.code != 404:
+                    raise
+                source_job = {}
+            published = source_job.get("published_dataset_snapshot") or {}
+            if published and self._snapshot_matches(snapshot, published):
+                self.runner.save(
+                    job,
+                    source_snapshot=snapshot,
+                    source_snapshot_rebased=True,
+                    source_snapshot_rebased_at=now(),
+                )
+                return snapshot
+        raise DomainError("来源数据集在提交后发生变化，请重新提交裁剪", 409)
+
     def _run_manual(self, job) -> None:
         """Remove user-selected frame ranges and join the rest in place."""
 
@@ -1242,15 +1400,9 @@ class TrimRunner:
 
                 require_mutable_dataset(self.settings, source, store=self.store)
             with dataset_lock(self.store, self._key(source)):
-                snapshot = source_snapshot(source)
-                stored = job.get("source_snapshot") or {}
-                if (
-                    snapshot["signature"] != stored.get("signature")
-                    or snapshot["bytes"] != stored.get("bytes")
-                ):
-                    raise DomainError(
-                        "来源数据集在提交后发生变化，请重新提交裁剪", 409
-                    )
+                snapshot = self._manual_start_snapshot(
+                    job, source_snapshot(source)
+                )
                 info = _read_json(source / "meta/info.json")
                 frames_before = info.get("total_frames")
                 if (
@@ -1258,6 +1410,16 @@ class TrimRunner:
                     or not isinstance(frames_before, int)
                 ):
                     raise DomainError("来源数据集格式或帧数已变化，请重新提交裁剪", 409)
+                removed = job["manual_removed_frames"] if job.get("manual_scope") == "dataset" else sum(
+                    stop - start for start, stop in job["manual_removed_ranges"]
+                )
+                save(
+                    job,
+                    source_snapshot=snapshot,
+                    source_count=info.get("total_episodes"),
+                    episode_count=info.get("total_episodes"),
+                    frame_count=max(0, frames_before - removed),
+                )
                 work = data_directory(
                     self.settings, job, "work", job["id"], exist_ok=False
                 )
@@ -1284,6 +1446,7 @@ class TrimRunner:
                         "fps": job.get("fps") or info.get("fps"),
                         "episode_index": job["manual_episode"],
                         "remove_ranges": job["manual_removed_ranges"],
+                        "uniform": job.get("manual_uniform"),
                     },
                 )
                 share_data_tree(work)
@@ -1292,8 +1455,9 @@ class TrimRunner:
                 save(
                     job,
                     stage=(
-                        f"手动裁剪 Episode {job['manual_episode']} "
-                        "与全部相机视频"
+                        "统一裁剪全部 Episode 与全部相机视频"
+                        if job.get("manual_scope") == "dataset" else
+                        f"手动裁剪 Episode {job['manual_episode']} 与全部相机视频"
                     ),
                 )
                 code, report, err = self.runner.command(
@@ -1311,9 +1475,6 @@ class TrimRunner:
                         "手动裁剪失败：" + err.read_text(errors="replace")[-2000:]
                     )
                 result = json.loads(report.read_text())
-                removed = sum(
-                    stop - start for start, stop in job["manual_removed_ranges"]
-                )
                 if (
                     result.get("validated") is not True
                     or result.get("version") != job["source_format"]
@@ -1323,6 +1484,8 @@ class TrimRunner:
                 ):
                     raise DomainError("手动裁剪结果的 Episode / 帧数与删除区间不一致")
                 summary = {
+                    "scope": job.get("manual_scope", "episode"),
+                    "uniform": job.get("manual_uniform"),
                     "episode_index": job["manual_episode"],
                     "removed_ranges": job["manual_removed_ranges"],
                     "frames": frames_before,

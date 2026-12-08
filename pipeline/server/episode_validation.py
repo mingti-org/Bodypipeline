@@ -7,6 +7,14 @@ from typing import Literal
 from pipeline.shared.core import DomainError
 
 InvalidEpisodePolicy = Literal["fail", "skip"]
+RolloutResult = Literal["success", "failed", "aborted", "unknown"]
+ROLLOUT_RESULT_CODES = {"unknown": 0, "success": 1, "failed": 2, "aborted": 3}
+
+
+def rollout_result(metadata: dict) -> RolloutResult:
+    rollout = metadata.get("rollout")
+    result = rollout.get("result_at_export") if isinstance(rollout, dict) else None
+    return result if isinstance(result, str) and result in ROLLOUT_RESULT_CODES else "unknown"
 
 
 def validate_episode_policy(value: str) -> InvalidEpisodePolicy:

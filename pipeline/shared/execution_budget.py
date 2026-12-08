@@ -5,6 +5,8 @@ from __future__ import annotations
 import os
 from dataclasses import dataclass
 
+MAX_EPISODE_WORKERS = 4
+
 
 def available_cpus() -> int:
     try:
@@ -17,6 +19,15 @@ def positive_int(value, name: str) -> int:
     if type(value) is not int or value < 1:
         raise ValueError(f"{name} 必须是正整数")
     return value
+
+
+def episode_worker_limit(config: dict) -> int:
+    workers = positive_int(
+        config.get("episode_workers", MAX_EPISODE_WORKERS), "slurm.episode_workers"
+    )
+    if workers > MAX_EPISODE_WORKERS:
+        raise ValueError(f"slurm.episode_workers 必须在 1–{MAX_EPISODE_WORKERS} 之间")
+    return workers
 
 
 @dataclass(frozen=True)

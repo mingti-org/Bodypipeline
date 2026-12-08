@@ -313,6 +313,22 @@ def test_real_merge_keeps_sources_tasks_videos_and_shared_output(
     subprocess.run(
         [python, str(SCENARIO), "create", str(fixtures), version], check=True
     )
+    if version == "v3.0":
+        # Older SIM producers wrote the task label as a pandas index column.
+        # Keep one source in that legacy layout to verify merge normalization.
+        pa = pytest.importorskip("pyarrow")
+        pq = pytest.importorskip("pyarrow.parquet")
+        tasks = fixtures / "input-1/meta/tasks.parquet"
+        table = pq.read_table(tasks)
+        pq.write_table(
+            pa.table(
+                {
+                    "task_index": table["task_index"],
+                    "__index_level_0__": table["task"],
+                }
+            ),
+            tasks,
+        )
     data_root = tmp_path / "shared"
     data_root.mkdir()
     settings = settings_factory(

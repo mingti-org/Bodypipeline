@@ -11,5 +11,38 @@
     }
   },
   "default_profile": "agilex_aloha",
-  "viewer_origin": "http://127.0.0.1:8082"
+  "flora": {
+    "enabled": false,
+    "src": "/workspace/flora/Flora-TempSeg",
+    "python": "/workspace/flora/.venv-annotation/bin/python",
+    "srun": "srun",
+    "ffmpeg": "ffmpeg",
+    "ffprobe": "ffprobe",
+    "model_cache": "/workspace/flora/models",
+    "hf_home": "/workspace/flora/huggingface",
+    "hf_endpoint": "https://hf-mirror.com",
+    "partition": "dev",
+    "gpus": 1,
+    "cpus_per_task": 8,
+    "generation_timeout_seconds": 900,
+    "timeout_seconds": 14400,
+    "profiles": {
+      "agilex": {
+        "profile": "yam",
+        "yam32": false,
+        "camera_roles": {
+          "main": "observation.images.front",
+          "left_wrist": "observation.images.left_wrist",
+          "right_wrist": "observation.images.right_wrist"
+        }
+      }
+    }
+  },
+  "viewer_origin": "http://127.0.0.1:8082",
+  "viewer_gateway": {
+    "embedded": false
+  },
+  "viewer_execution_identity": {
+    "enabled": false
+  }
 }

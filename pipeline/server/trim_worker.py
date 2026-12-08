@@ -715,6 +715,13 @@ def manual_plan(spec: dict) -> list[dict]:
 
     from letools.plugins import open_dataset
 
+    if spec.get("uniform") is not None:
+        result = uniform_preflight(spec)
+        if not result["valid"]:
+            invalid = [str(row["episode_index"]) for row in result["episodes"] if row["error"]]
+            raise ValueError("统一裁剪会越界或裁空 Episode：" + ", ".join(invalid))
+        return result["episodes"]
+
     index = spec.get("episode_index")
     if isinstance(index, bool) or not isinstance(index, int) or index < 0:
         raise ValueError("episode_index 必须是非负整数")
@@ -773,10 +780,23 @@ def trim_manual(spec: dict) -> dict:
     return trim({**spec, "mode": "trim", "episodes": rows})
 
 
+def uniform_preflight(spec: dict) -> dict:
+    from letools.plugins import open_dataset
+    from pipeline.server.uniform_trim import uniform_plan
+
+    source = open_dataset(Path(spec["source"]))
+    result = uniform_plan(source.episodes, source.metadata.fps, spec["uniform"])
+    if result["frames"] != source.metadata.total_frames or result["episode_count"] != source.metadata.total_episodes:
+        raise ValueError("数据集总帧数或 Episode 数与明细不一致，请先修复元数据")
+    return result
+
+
 def _write_metadata(path: Path, value: dict) -> None:
     from pipeline.shared.core import atomic_json
+    from pipeline.server.storage import share_data_path
 
     atomic_json(path, value)
+    share_data_path(path)
 
 
 def run(spec_path: str) -> dict:
@@ -794,6 +814,13 @@ def run(spec_path: str) -> dict:
 
 
 def main() -> None:
+    if sys.argv[1:] == ["--uniform-preflight"]:
+        try:
+            print(json.dumps(uniform_preflight(json.load(sys.stdin)), ensure_ascii=False, allow_nan=False))
+        except Exception as exc:
+            print(str(exc), file=sys.stderr)
+            raise SystemExit(1) from None
+        return
     parser = argparse.ArgumentParser()
     parser.add_argument("spec")
     args = parser.parse_args()

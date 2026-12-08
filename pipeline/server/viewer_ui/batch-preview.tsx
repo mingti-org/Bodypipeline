@@ -1,6 +1,11 @@
 "use client";
 
 import React, { useCallback, useEffect, useRef, useState } from "react";
+import { EpisodeRatingPanel, EpisodeCode } from "@/components/episode-rating";
+import {
+  SidebarResizeHandle,
+  useSidebarResize,
+} from "@/components/sidebar-resize";
 import { ThemeToggle } from "@/components/theme-toggle";
 import {
   FlaggedEpisodesProvider,
@@ -342,11 +347,13 @@ function VideoCard({
           单条标注 ↗
         </a>
       </footer>
+      <EpisodeRatingPanel repoId={repoId} episode={episode} compact />
     </article>
   );
 }
 
 function BatchWall({ repoId }: { repoId: string }) {
+  const resize = useSidebarResize();
   const flags = useFlaggedEpisodes();
   const [catalog, setCatalog] = useState<BatchCatalog | null>(null);
   const [error, setError] = useState("");
@@ -506,201 +513,227 @@ function BatchWall({ repoId }: { repoId: string }) {
   }
 
   return (
-    <main className="batch-preview">
-      <header className="batch-heading">
-        <div>
-          <a
-            className="batch-back"
-            href={`/${repoId}/episode_${visible[0] ?? 0}`}
-          >
-            ← 单条预览
-          </a>
-          <h1>批量视频预览</h1>
-          <p>
-            {repoId} <span>· 同批 Episode，统一视角快速巡检</span>
-          </p>
-        </div>
-        <ThemeToggle />
-      </header>
-      <section className="batch-toolbar" aria-label="批量播放控制">
-        <div className="batch-toolbar-row">
-          <div className="batch-layout-options" aria-label="每批视频数量">
-            {GRID_SIZES.map((value) => (
-              <button
-                key={value}
-                type="button"
-                aria-pressed={size === value}
-                onClick={() => {
-                  setSize(value);
+    <div className="bp-batch-shell" style={resize.style}>
+      <div className="bp-sidebar-shell bp-batch-sidebar">
+        <nav className="bp-resizable-nav" aria-label="批量预览 Episode 导航">
+          <h2>Episode 列表</h2>
+          <p>{episodes.length} 段 · 点击定位批次</p>
+          {episodes.map((episode, index) => (
+            <button
+              type="button"
+              key={episode}
+              aria-current={visible.includes(episode) ? "true" : undefined}
+              onClick={() => {
+                setPage(Math.floor(index / size));
+                setFocused(null);
+                setPlaying(false);
+              }}
+            >
+              Episode {episode}
+              <EpisodeCode repoId={repoId} episode={episode} />
+            </button>
+          ))}
+        </nav>
+        <SidebarResizeHandle width={resize.width} update={resize.update} />
+      </div>
+      <main className="batch-preview">
+        <header className="batch-heading">
+          <div>
+            <a
+              className="batch-back"
+              href={`/${repoId}/episode_${visible[0] ?? 0}`}
+            >
+              ← 单条预览
+            </a>
+            <h1>批量视频预览</h1>
+            <p>
+              {repoId} <span>· 同批 Episode，统一视角快速巡检</span>
+            </p>
+          </div>
+          <ThemeToggle />
+        </header>
+        <section className="batch-toolbar" aria-label="批量播放控制">
+          <div className="batch-toolbar-row">
+            <div className="batch-layout-options" aria-label="每批视频数量">
+              {GRID_SIZES.map((value) => (
+                <button
+                  key={value}
+                  type="button"
+                  aria-pressed={size === value}
+                  onClick={() => {
+                    setSize(value);
+                    setPage(0);
+                  }}
+                >
+                  {value} 路
+                </button>
+              ))}
+            </div>
+            <label>
+              视角{" "}
+              <select
+                aria-label="统一视频视角"
+                value={camera}
+                disabled={!catalog || loading}
+                onChange={(event) => setCamera(event.target.value)}
+              >
+                {catalog?.cameras.map((key) => (
+                  <option key={key} value={key}>
+                    {key.replace(/^observation\.images?\./, "")}
+                  </option>
+                ))}
+              </select>
+            </label>
+            <label>
+              倍速{" "}
+              <select
+                aria-label="统一播放倍速"
+                value={rate}
+                onChange={(event) => setRate(Number(event.target.value))}
+              >
+                {[0.5, 1, 1.5, 2, 4].map((value) => (
+                  <option key={value} value={value}>
+                    {value}×
+                  </option>
+                ))}
+              </select>
+            </label>
+            <label className="batch-filter">
+              <input
+                type="checkbox"
+                checked={onlyFlagged}
+                onChange={(event) => {
+                  setOnlyFlagged(event.target.checked);
                   setPage(0);
                 }}
+              />
+              仅待检查 <span>{flags.count}</span>
+            </label>
+          </div>
+          <div className="batch-toolbar-row">
+            <button
+              className="batch-primary"
+              type="button"
+              disabled={loading || !!error || !visible.length}
+              onClick={() => {
+                if (!playing && progress >= 0.999) seekAll(0);
+                setPlaying((previous) => !previous);
+              }}
+            >
+              {playing ? "Ⅱ 全部暂停" : "▶ 全部播放"}
+            </button>
+            <button
+              type="button"
+              disabled={!visible.length || loading}
+              onClick={() => {
+                seekAll(0);
+                setPlaying(true);
+              }}
+            >
+              从头播放
+            </button>
+            <label className="batch-seek">
+              整批定位{" "}
+              <input
+                type="range"
+                aria-label="整批百分比进度"
+                min="0"
+                max="1000"
+                value={Math.round(progress * 1000)}
+                disabled={!visible.length || loading}
+                onChange={(event) => seekAll(Number(event.target.value) / 1000)}
+              />
+              <output>{Math.round(progress * 100)}%</output>
+            </label>
+            <div className="batch-pagination">
+              <button
+                type="button"
+                disabled={currentPage === 0 || loading}
+                onClick={() => setPage((previous) => previous - 1)}
               >
-                {value} 路
+                ← 上一批
               </button>
+              <span>
+                {currentPage + 1} / {pages}
+              </span>
+              <button
+                type="button"
+                disabled={currentPage >= pages - 1 || loading}
+                onClick={() => setPage((previous) => previous + 1)}
+              >
+                下一批 →
+              </button>
+            </div>
+          </div>
+        </section>
+        <div className="batch-summary">
+          <span>
+            {loading
+              ? "正在读取视频目录…"
+              : `${episodes.length} 条数据 · 本批 ${visible.length} 路 · 就绪 ${status.ready} · 播完 ${status.ended}${status.failed ? ` · 加载失败 ${status.failed}` : ""}`}
+          </span>
+          <span>静音播放 · 拖动按各自时长定位 · 双击放大</span>
+        </div>
+        {flags.storageError && (
+          <p role="alert" className="batch-notice">
+            {flags.storageError}
+          </p>
+        )}
+        {error ? (
+          <div className="batch-empty" role="alert">
+            <strong>预览暂不可用</strong>
+            <p>{error}</p>
+            <button onClick={() => setGeneration((previous) => previous + 1)}>
+              重新加载
+            </button>
+          </div>
+        ) : loading ? (
+          <div className="batch-empty">正在读取 Episode 与视角信息…</div>
+        ) : !visible.length ? (
+          <div className="batch-empty">
+            <strong>
+              {onlyFlagged ? "还没有待检查的数据" : "当前没有可预览的 Episode"}
+            </strong>
+            <p>
+              {onlyFlagged
+                ? "在视频右上角点「待检查」，即可在这里集中查看。"
+                : "请检查数据集或回收站。"}
+            </p>
+            {onlyFlagged && (
+              <button onClick={() => setOnlyFlagged(false)}>
+                查看全部数据
+              </button>
+            )}
+          </div>
+        ) : (
+          <div className={`batch-grid batch-grid-${size}`} key={batchKey}>
+            {visible.map((episode) => (
+              <VideoCard
+                key={`${camera}:${episode}`}
+                clip={catalog!.clips[camera]?.[episode]}
+                episode={episode}
+                repoId={repoId}
+                playing={playing}
+                rate={rate}
+                seek={seek}
+                focused={focused === episode}
+                onFocus={setFocused}
+                onReport={onReport}
+              />
             ))}
           </div>
-          <label>
-            视角{" "}
-            <select
-              aria-label="统一视频视角"
-              value={camera}
-              disabled={!catalog || loading}
-              onChange={(event) => setCamera(event.target.value)}
-            >
-              {catalog?.cameras.map((key) => (
-                <option key={key} value={key}>
-                  {key.replace(/^observation\.images?\./, "")}
-                </option>
-              ))}
-            </select>
-          </label>
-          <label>
-            倍速{" "}
-            <select
-              aria-label="统一播放倍速"
-              value={rate}
-              onChange={(event) => setRate(Number(event.target.value))}
-            >
-              {[0.5, 1, 1.5, 2, 4].map((value) => (
-                <option key={value} value={value}>
-                  {value}×
-                </option>
-              ))}
-            </select>
-          </label>
-          <label className="batch-filter">
-            <input
-              type="checkbox"
-              checked={onlyFlagged}
-              onChange={(event) => {
-                setOnlyFlagged(event.target.checked);
-                setPage(0);
-              }}
-            />
-            仅待检查 <span>{flags.count}</span>
-          </label>
-        </div>
-        <div className="batch-toolbar-row">
-          <button
-            className="batch-primary"
-            type="button"
-            disabled={loading || !!error || !visible.length}
-            onClick={() => {
-              if (!playing && progress >= 0.999) seekAll(0);
-              setPlaying((previous) => !previous);
-            }}
-          >
-            {playing ? "Ⅱ 全部暂停" : "▶ 全部播放"}
-          </button>
-          <button
-            type="button"
-            disabled={!visible.length || loading}
-            onClick={() => {
-              seekAll(0);
-              setPlaying(true);
-            }}
-          >
-            从头播放
-          </button>
-          <label className="batch-seek">
-            整批定位{" "}
-            <input
-              type="range"
-              aria-label="整批百分比进度"
-              min="0"
-              max="1000"
-              value={Math.round(progress * 1000)}
-              disabled={!visible.length || loading}
-              onChange={(event) => seekAll(Number(event.target.value) / 1000)}
-            />
-            <output>{Math.round(progress * 100)}%</output>
-          </label>
-          <div className="batch-pagination">
-            <button
-              type="button"
-              disabled={currentPage === 0 || loading}
-              onClick={() => setPage((previous) => previous - 1)}
-            >
-              ← 上一批
-            </button>
-            <span>
-              {currentPage + 1} / {pages}
-            </span>
-            <button
-              type="button"
-              disabled={currentPage >= pages - 1 || loading}
-              onClick={() => setPage((previous) => previous + 1)}
-            >
-              下一批 →
-            </button>
-          </div>
-        </div>
-      </section>
-      <div className="batch-summary">
-        <span>
-          {loading
-            ? "正在读取视频目录…"
-            : `${episodes.length} 条数据 · 本批 ${visible.length} 路 · 就绪 ${status.ready} · 播完 ${status.ended}${status.failed ? ` · 加载失败 ${status.failed}` : ""}`}
-        </span>
-        <span>静音播放 · 拖动按各自时长定位 · 双击放大</span>
-      </div>
-      {flags.storageError && (
-        <p role="alert" className="batch-notice">
-          {flags.storageError}
+        )}
+        {focused !== null && (
+          <div
+            className="batch-focus-backdrop"
+            onClick={() => setFocused(null)}
+          />
+        )}
+        <p className="batch-footnote">
+          待检查标记保存在当前浏览器，单条预览与批量预览共用。每条播放结束后停在最后一帧，切换批次或视角会暂停并从头准备。
         </p>
-      )}
-      {error ? (
-        <div className="batch-empty" role="alert">
-          <strong>预览暂不可用</strong>
-          <p>{error}</p>
-          <button onClick={() => setGeneration((previous) => previous + 1)}>
-            重新加载
-          </button>
-        </div>
-      ) : loading ? (
-        <div className="batch-empty">正在读取 Episode 与视角信息…</div>
-      ) : !visible.length ? (
-        <div className="batch-empty">
-          <strong>
-            {onlyFlagged ? "还没有待检查的数据" : "当前没有可预览的 Episode"}
-          </strong>
-          <p>
-            {onlyFlagged
-              ? "在视频右上角点「待检查」，即可在这里集中查看。"
-              : "请检查数据集或回收站。"}
-          </p>
-          {onlyFlagged && (
-            <button onClick={() => setOnlyFlagged(false)}>查看全部数据</button>
-          )}
-        </div>
-      ) : (
-        <div className={`batch-grid batch-grid-${size}`} key={batchKey}>
-          {visible.map((episode) => (
-            <VideoCard
-              key={`${camera}:${episode}`}
-              clip={catalog!.clips[camera]?.[episode]}
-              episode={episode}
-              repoId={repoId}
-              playing={playing}
-              rate={rate}
-              seek={seek}
-              focused={focused === episode}
-              onFocus={setFocused}
-              onReport={onReport}
-            />
-          ))}
-        </div>
-      )}
-      {focused !== null && (
-        <div
-          className="batch-focus-backdrop"
-          onClick={() => setFocused(null)}
-        />
-      )}
-      <p className="batch-footnote">
-        待检查标记保存在当前浏览器，单条预览与批量预览共用。每条播放结束后停在最后一帧，切换批次或视角会暂停并从头准备。
-      </p>
-    </main>
+      </main>
+    </div>
   );
 }
 

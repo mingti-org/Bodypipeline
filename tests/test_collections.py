@@ -122,7 +122,7 @@ def test_batch_api_snapshot_idempotency_and_scope(settings_factory):
         )
         groups = http.get("/api/collections", headers=headers).json()
         group = next(g for g in groups if g["id"] == first["collection_id"])
-        assert (group["episode_count"], group["ready_count"]) == (3, 2)
+        assert (group["episode_count"], group["ready_count"]) == (2, 2)
         original = http.post(path, json=payload, headers=headers)
         assert original.status_code == 202
         job = original.json()

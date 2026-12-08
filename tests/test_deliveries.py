@@ -11,6 +11,62 @@ from pipeline.server.delivery_validation_worker import validate
 from pipeline.shared.core import DomainError, canonical, file_hash
 
 
+def test_delivery_validation_mode_rejects_unknown_values(settings_factory):
+    with pytest.raises(ValueError, match="delivery_validation_mode"):
+        settings_factory("server", delivery_validation_mode="skip")
+
+
+def test_delivery_supersedes_acceptance_is_boolean(settings_factory):
+    with pytest.raises(ValueError, match="delivery_accept_supersedes"):
+        settings_factory("server", delivery_accept_supersedes="yes")
+
+
+def test_header_allows_supersedes_only_with_explicit_approval(
+    settings_factory, tmp_path
+):
+    batch = tmp_path / "batch-001"
+    (batch / "lerobot").mkdir(parents=True)
+    (batch / "lerobot/placeholder").write_text("x")
+    manifest = {
+        "schema": "bodypipeline-lerobot-delivery/1",
+        "delivery_id": "delivery-002",
+        "dataset_id": "sim-insert",
+        "robot_type": "sim",
+        "feature_schema_id": "joint-v1",
+        "format": "lerobot",
+        "codebase_version": "v3.0",
+        "dataset_path": "lerobot",
+        "total_episodes": 1,
+        "total_frames": 1,
+        "fps": 10,
+        "created_at": "2026-11-11T00:00:00Z",
+        "episode_ids": ["delivery-002-0"],
+        "supersedes_delivery_id": "delivery-001",
+        "files": [
+            {
+                "path": "lerobot/placeholder",
+                "size_bytes": 1,
+                "sha256": "0" * 64,
+            }
+        ],
+    }
+    (batch / "delivery.json").write_bytes(canonical(manifest))
+    (batch / "READY").write_bytes(
+        canonical(
+            {
+                "delivery_id": manifest["delivery_id"],
+                "manifest_sha256": file_hash(batch / "delivery.json"),
+            }
+        )
+    )
+    source = {"robot_type": "sim"}
+    with pytest.raises(DomainError, match="人工审核"):
+        header(batch, source, settings_factory("server"))
+
+    approved = settings_factory("server", delivery_accept_supersedes=True)
+    assert header(batch, source, approved)["supersedes_delivery_id"] == "delivery-001"
+
+
 def publish(
     root,
     *,
@@ -196,6 +252,38 @@ def setup_scanner(settings_factory, tmp_path, monkeypatch):
     return root, settings, app
 
 
+def test_delivery_import_persists_batch_name(settings_factory, tmp_path):
+    settings = settings_factory("server")
+    app = create_app(settings, background=False)
+    dataset = tmp_path / "batch-20261111-000005/lerobot"
+    (dataset / "meta").mkdir(parents=True)
+    (dataset / "meta/info.json").write_text(
+        json.dumps(
+            {
+                "codebase_version": "v3.0",
+                "robot_type": "sim",
+                "total_episodes": 2,
+                "total_frames": 5,
+            }
+        )
+    )
+    app.state.imports._import_lerobot(
+        dataset,
+        "sim",
+        delivery={
+            "delivery_id": "sim-drawer-cycle-20261111-000005",
+            "dataset_id": "sim-drawer-cycle",
+            "feature_schema_id": "joint-v1",
+            "manifest_sha256": "abc123",
+            "batch_name": "batch-20261111-000005",
+        },
+    )
+
+    job = app.state.ingest.store.all("job")[0]
+    assert job["dataset_name"] == "sim-drawer-cycle"
+    assert job["batch_name"] == "batch-20261111-000005"
+
+
 def test_incremental_registration_restart_and_read_only(
     settings_factory, tmp_path, monkeypatch
 ):
@@ -213,6 +301,7 @@ def test_incremental_registration_restart_and_read_only(
         assert job["robot_type"] == "sim" and job["immutable_delivery"]
         assert "runtime_id" not in job and "provider" not in job
         assert job["dataset_name"] == "sim-insert"
+        assert job["batch_name"] == "batch-001"
         assert (
             http.post(
                 "/api/imports", headers=auth, json={"path": str(batch / "lerobot")}
@@ -251,6 +340,70 @@ def test_incremental_registration_restart_and_read_only(
         restarted.request()
         restarted.tick()
         assert restarted.status()["deliveries"][0]["conflict"]
+
+
+def test_fast_validation_mode_skips_file_hash_and_video_decode(
+    settings_factory, tmp_path, monkeypatch
+):
+    root, settings, app = setup_scanner(settings_factory, tmp_path, monkeypatch)
+    settings.delivery_validation_mode = "fast"
+    publish(root)
+    monkeypatch.setattr(
+        "pipeline.server.deliveries.validate_dataset",
+        lambda *args, **kwargs: pytest.fail("fast mode must not start decoder"),
+    )
+
+    app.state.deliveries.tick()
+
+    row = app.state.ingest.store.all("delivery")[0]
+    assert row["state"] == "REGISTERED"
+    assert row["validation"] == {
+        "mode": "fast",
+        "sha256_verified": False,
+        "video_decoded": False,
+    }
+    assert app.state.deliveries.status()["validation_mode"] == "fast"
+
+
+def test_scanner_prewarms_pandas_index_instruction_source(
+    settings_factory, tmp_path, monkeypatch
+):
+    root, _, app = setup_scanner(settings_factory, tmp_path, monkeypatch)
+    batch = publish(root)
+    original_ready = file_hash(batch / "READY")
+    warmed = []
+
+    def warm(path):
+        warmed.append(path)
+        return {"tasks": [{"task_index": 0, "task": "insert"}]}
+
+    monkeypatch.setattr(app.state.instructions, "warm", warm)
+    app.state.deliveries.tick()
+
+    row = app.state.ingest.store.all("delivery")[0]
+    assert warmed == [batch / "lerobot"]
+    assert row["state"] == "REGISTERED"
+    assert row["instruction_source_warmed_at"]
+    assert row["instruction_source_warm_error"] is None
+    assert file_hash(batch / "READY") == original_ready
+
+
+def test_instruction_warm_failure_does_not_fail_registration(
+    settings_factory, tmp_path, monkeypatch
+):
+    root, _, app = setup_scanner(settings_factory, tmp_path, monkeypatch)
+    publish(root)
+
+    def warm(_path):
+        raise RuntimeError("temporary reader failure")
+
+    monkeypatch.setattr(app.state.instructions, "warm", warm)
+    app.state.deliveries.tick()
+
+    row = app.state.ingest.store.all("delivery")[0]
+    assert row["state"] == "REGISTERED"
+    assert row["instruction_source_warm_error"] == "temporary reader failure"
+    assert row["instruction_source_warm_next_retry_at"] > row["updated_at"]
 
 
 def test_unready_bad_hash_retry_and_other_batches_continue(

@@ -7,6 +7,7 @@ registration, so a crash between the two writes can safely finish on restart.
 
 from __future__ import annotations
 
+import logging
 import os
 import stat
 import threading
@@ -16,15 +17,18 @@ from pipeline.shared.core import DomainError, digest, now
 
 from .delivery_validation import header, inventory, read_json, validate_dataset
 
+log = logging.getLogger("pipeline.server.deliveries")
+
 
 class DeliveryScanner:
-    def __init__(self, settings, imports, datasets, runner):
+    def __init__(self, settings, imports, datasets, runner, instruction_review=None):
         self.settings, self.imports, self.datasets, self.runner = (
             settings,
             imports,
             datasets,
             runner,
         )
+        self.instruction_review = instruction_review
         self.store = imports.store
         self.lock = threading.Lock()
         self.requested = threading.Event()
@@ -56,6 +60,7 @@ class DeliveryScanner:
         return {
             "enabled": bool(self.settings.delivery_sources),
             "scan_seconds": self.settings.delivery_scan_seconds,
+            "validation_mode": self.settings.delivery_validation_mode,
             "requested": self.requested.is_set(),
             "sources": self.store.all("delivery_source"),
             "counts": {
@@ -138,6 +143,31 @@ class DeliveryScanner:
                     "同一 feature_schema_id 的字段定义发生变化，请升级语义版本", 409
                 )
 
+    def _warm_instructions(self, row, path):
+        if (
+            self.instruction_review is None
+            or row.get("instruction_source_warmed_at")
+            or row.get("instruction_source_warm_next_retry_at", 0) > now()
+        ):
+            return False
+        try:
+            self.instruction_review.warm(path)
+        except Exception as exc:
+            row.update(
+                instruction_source_warm_error=str(exc)[:2000],
+                instruction_source_warm_next_retry_at=(
+                    now() + self.settings.delivery_retry_seconds
+                ),
+            )
+            log.warning("无法预生成语言指令缓存 %s: %s", path, exc)
+        else:
+            row.update(
+                instruction_source_warmed_at=now(),
+                instruction_source_warm_error=None,
+                instruction_source_warm_next_retry_at=0,
+            )
+        return True
+
     def _process(self, batch, source, force=False):
         data = header(batch, source, self.settings)
         invalid_key = digest({"invalid_batch": str(batch)})[:32]
@@ -159,8 +189,13 @@ class DeliveryScanner:
                     batch, data, self.settings, hash_files=False, stopping=self.stopping
                 ) != [tuple(s) for s in row["inventory"]]:
                     raise DomainError("已登记不可变批次的文件发生变化", 409)
+                changed = False
                 if row.get("conflict"):
                     row.update(conflict=None, updated_at=now())
+                    changed = True
+                if self._warm_instructions(row, batch / "lerobot"):
+                    changed = True
+                if changed:
                     self.store.put("delivery", key, row)
             except (DomainError, OSError) as exc:
                 row.update(conflict=str(exc), updated_at=now())
@@ -182,13 +217,30 @@ class DeliveryScanner:
             error=None,
             updated_at=now(),
             attempts=row.get("attempts", 0) + 1,
+            supersedes_delivery_id=data.get("supersedes_delivery_id"),
         )
         self.store.put("delivery", key, row)
         try:
-            before = inventory(batch, data, self.settings, stopping=self.stopping)
-            result = validate_dataset(
-                batch, data, self.settings, stopping=self.stopping
+            full_validation = (
+                self.settings.delivery_validation_mode == "full"
             )
+            before = inventory(
+                batch,
+                data,
+                self.settings,
+                hash_files=full_validation,
+                stopping=self.stopping,
+            )
+            if full_validation:
+                result = validate_dataset(
+                    batch, data, self.settings, stopping=self.stopping
+                )
+            else:
+                result = {
+                    "mode": "fast",
+                    "sha256_verified": False,
+                    "video_decoded": False,
+                }
             info = read_json(
                 batch / "lerobot/meta/info.json", self.settings.max_manifest_bytes
             )
@@ -221,8 +273,11 @@ class DeliveryScanner:
                 self.datasets.check_import(str(batch / "lerobot"))
                 path = self.imports.resolve(str(batch / "lerobot"))
                 registered = self.imports._import_lerobot(
-                    path, data["robot_type"], delivery=data
+                    path,
+                    data["robot_type"],
+                    delivery={**data, "batch_name": batch.name},
                 )
+            self._warm_instructions(row, path)
             row.update(
                 state="REGISTERED",
                 job_id=registered["job_id"],

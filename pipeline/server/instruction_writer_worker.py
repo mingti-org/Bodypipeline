@@ -10,6 +10,7 @@ from __future__ import annotations
 import json
 import os
 import shutil
+import stat
 import sys
 import time
 from collections import Counter, defaultdict
@@ -28,6 +29,14 @@ def _fsync_dir(path: Path):
         os.close(descriptor)
 
 
+def _task_text(row: dict) -> str:
+    for key in ("task", "__index_level_0__"):
+        value = row.get(key)
+        if isinstance(value, str) and value.strip():
+            return value
+    raise ValueError("tasks 行缺少 task/__index_level_0__ 指令文本")
+
+
 def _tasks(root: Path):
     parquet = root / "meta/tasks.parquet"
     jsonl = root / "meta/tasks.jsonl"
@@ -42,7 +51,7 @@ def _tasks(root: Path):
     else:
         raise ValueError("数据集缺少 meta/tasks.parquet / tasks.jsonl")
     result = [
-        {"task_index": int(row["task_index"]), "task": str(row["task"])}
+        {"task_index": int(row["task_index"]), "task": _task_text(row)}
         for row in rows
     ]
     if len({row["task_index"] for row in result}) != len(result):
@@ -264,11 +273,13 @@ def _backup(source: Path, target: Path):
     target.parent.mkdir(parents=True, exist_ok=True)
     try:
         os.link(source, target)
-    except OSError as exc:
-        raise OSError(f"无法创建保留 inode 的事务备份：{exc}") from exc
+    except OSError:
+        shutil.copy2(source, target)
 
 
 def _replace(staged: Path, target: Path):
+    # The staged file inherits the worker umask, not the dataset file mode.
+    staged.chmod(stat.S_IMODE(target.stat().st_mode) & 0o777)
     staged.replace(target)
     _fsync_dir(target.parent)
 
@@ -462,18 +473,9 @@ def recover(root: Path) -> dict:
         if journal.get("state") == "committed":
             continue
         _rollback(root, journal)
-        journal_path.unlink()
-        _fsync_dir(journal_path.parent)
+        journal["state"] = "rolled_back"
+        _write_journal(journal_path, journal)
         recovered.append(journal["operation_id"])
-    temporary_journals = list(
-        (root / "meta").glob(
-            ".bodypipeline-instruction-journal-*.json.tmp"
-        )
-    )
-    for journal_path in temporary_journals:
-        journal_path.unlink()
-    if temporary_journals:
-        _fsync_dir(root / "meta")
     for directory in (root / "meta").glob(
         ".bodypipeline-instruction-stage-*"
     ):

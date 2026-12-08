@@ -3,8 +3,10 @@ from __future__ import annotations
 import json
 import math
 import os
+import re
 from dataclasses import dataclass, field
 from pathlib import Path
+from urllib.parse import urlsplit
 
 from .core import digest
 from .hdf5 import AGILEX_HDF5_FORMAT, LEGACY_AGILEX_RAW_FORMAT
@@ -95,6 +97,8 @@ class Settings:
     delivery_scan_seconds: float = 60.0
     delivery_retry_seconds: float = 300.0
     delivery_scan_batch_limit: int = 10
+    delivery_validation_mode: str = "full"
+    delivery_accept_supersedes: bool = False
     token: str = ""
     login_password: str = ""
     device_token: str = ""
@@ -119,11 +123,17 @@ class Settings:
     processing_mode: str = "real"
     auto_process: bool = False
     poll_seconds: float = 2.0
+    max_concurrent_jobs: int = 4
     cookie_secure: bool = False
+    # Exact browser origins accepted when TLS terminates at an upstream proxy.
+    # The request origin still works without configuration for direct access.
+    allowed_origins: list[str] = field(default_factory=list)
     # Deployment setting: when the Server is only reachable on a trusted
     # network such as Tailscale, the browser login can be disabled entirely.
     trusted_network: bool = False
     viewer_origin: str = "http://127.0.0.1:8082"
+    viewer_gateway: dict = field(default_factory=dict)
+    viewer_execution_identity: dict = field(default_factory=dict)
     viewer_ui_port: int = 3100
     viewer_data_port: int = 8765
     viewer_ttl: int = 1800
@@ -156,10 +166,23 @@ class Settings:
     argus_annotation_inspection: str = "auto"
     argus_annotation_field_dictionary: bool = False
     argus_annotation_note: str = ""
+    flora: dict = field(default_factory=dict)
+    user_sessions: dict = field(default_factory=dict)
+    # Trusted deployment paths/settings; never accepted as HTTP commands.
+    codex_bin: str = "codex"
+    codex_model: str = ""
+    codex_models: list[str] = field(default_factory=list)
+    codex_reasoning: str = ""
+    codex_timeout: int = 1800
+    codex_max_images: int = 96
+    codex_max_image_bytes: int = 32 * 1024 * 1024
+    codex_max_prompt_chars: int = 180000
+    codex_max_output_bytes: int = 2 * 1024 * 1024
+    codex_max_part_seconds: float = 60.0
     slurm: dict = field(default_factory=dict)
     # Trusted deployment setting, not a user-supplied conversion option.
     conversion_image_storage: str = "materialized"
-    conversion_prepare_in_allocation: bool = False
+    conversion_prepare_in_allocation: bool = True
     devices: list[dict] = field(default_factory=list)
     accepted_capture_profile_hashes: list[str] = field(default_factory=list)
     replay: dict = field(default_factory=dict)
@@ -167,6 +190,11 @@ class Settings:
     background_transfer: dict = field(default_factory=dict)
 
     def __post_init__(self):
+        if (
+            type(self.max_concurrent_jobs) is not int
+            or not 1 <= self.max_concurrent_jobs <= 16
+        ):
+            raise ValueError("max_concurrent_jobs 必须是 1–16 之间的整数")
         from .delivery_config import validate_delivery_config
 
         validate_delivery_config(self)
@@ -175,6 +203,30 @@ class Settings:
         self.argus_prices = validate_argus_prices(self.argus_prices)
         if type(self.argus_annotation_unlimited) is not bool:
             raise ValueError("argus_annotation_unlimited 必须是布尔值")
+        if not isinstance(self.codex_bin, str) or not self.codex_bin.strip():
+            raise ValueError("codex_bin 必须是受信 CLI 路径或可执行文件名")
+        if not isinstance(self.codex_models, list) or any(
+            not isinstance(v, str) or not v.strip() for v in self.codex_models
+        ):
+            raise ValueError("codex_models 必须是模型名列表")
+        if self.codex_reasoning not in {"", "low", "medium", "high", "xhigh"}:
+            raise ValueError("codex_reasoning 无效")
+        if (
+            type(self.codex_max_part_seconds) not in (int, float)
+            or not math.isfinite(self.codex_max_part_seconds)
+            or not 0.5 <= self.codex_max_part_seconds <= 450
+        ):
+            raise ValueError("codex_max_part_seconds 应在 0.5 到 450 秒之间")
+        for key, low, high in (
+            ("codex_timeout", 10, 86400),
+            ("codex_max_images", 1, 500),
+            ("codex_max_image_bytes", 1024, 200 * 1024 * 1024),
+            ("codex_max_prompt_chars", 1000, 1000000),
+            ("codex_max_output_bytes", 1024, 16 * 1024 * 1024),
+        ):
+            value = getattr(self, key)
+            if type(value) is not int or not low <= value <= high:
+                raise ValueError(f"{key} 应在 {low} 到 {high} 之间")
         if self.conversion_image_storage not in {"materialized", "reference"}:
             raise ValueError(
                 "conversion_image_storage 必须是 materialized 或 reference"
@@ -183,9 +235,68 @@ class Settings:
             raise ValueError("conversion_prepare_in_allocation 必须是布尔值")
         if type(self.trusted_network) is not bool:
             raise ValueError("trusted_network 必须是布尔值")
-        from .execution_budget import ExecutionBudget
+        self._validate_allowed_origins()
+        self._validate_viewer_gateway_configuration()
+        self._validate_viewer_execution_identity_configuration()
+        from .execution_budget import ExecutionBudget, episode_worker_limit
 
         ExecutionBudget.resolve(self.slurm)
+        episode_worker_limit(self.slurm)
+        self._validate_user_sessions_configuration()
+        self._validate_flora_configuration()
+
+    def _validate_allowed_origins(self):
+        if not isinstance(self.allowed_origins, list):
+            raise ValueError("allowed_origins 必须是 origin 字符串列表")
+        normalized = []
+        for value in self.allowed_origins:
+            if not isinstance(value, str):
+                raise ValueError("allowed_origins 必须是 origin 字符串列表")
+            parsed = urlsplit(value.strip())
+            if (
+                parsed.scheme.lower() not in {"http", "https"}
+                or not parsed.hostname
+                or parsed.username
+                or parsed.password
+                or parsed.path not in {"", "/"}
+                or parsed.query
+                or parsed.fragment
+            ):
+                raise ValueError(
+                    "allowed_origins 只能包含不带路径的 http(s) origin"
+                )
+            origin = f"{parsed.scheme.lower()}://{parsed.netloc.lower()}"
+            if origin not in normalized:
+                normalized.append(origin)
+        self.allowed_origins = normalized
+
+    def _validate_viewer_gateway_configuration(self):
+        if not isinstance(self.viewer_gateway, dict):
+            raise ValueError("viewer_gateway 必须是对象")
+        unknown = set(self.viewer_gateway) - {"embedded"}
+        if unknown:
+            raise ValueError(
+                f"viewer_gateway 包含未知字段：{', '.join(sorted(unknown))}"
+            )
+        if (
+            "embedded" in self.viewer_gateway
+            and type(self.viewer_gateway["embedded"]) is not bool
+        ):
+            raise ValueError("viewer_gateway.embedded 必须为布尔值")
+
+    def _validate_viewer_execution_identity_configuration(self):
+        if not isinstance(self.viewer_execution_identity, dict):
+            raise ValueError("viewer_execution_identity 必须是对象")
+        unknown = set(self.viewer_execution_identity) - {"enabled"}
+        if unknown:
+            raise ValueError(
+                "viewer_execution_identity 包含未知字段：" + ", ".join(sorted(unknown))
+            )
+        if (
+            "enabled" in self.viewer_execution_identity
+            and type(self.viewer_execution_identity["enabled"]) is not bool
+        ):
+            raise ValueError("viewer_execution_identity.enabled 必须为布尔值")
 
     @classmethod
     def load(cls, role: str, path: str | None = None):
@@ -224,10 +335,7 @@ class Settings:
             "mock",
             "ros2",
             "external",
-        } or settings.processing_mode not in {
-            "demo",
-            "real",
-        }:
+        } or settings.processing_mode not in {"demo", "real"}:
             raise ValueError("mode / processing_mode 配置无效")
         if (settings.mode == "ros2" or role == "bridge") and len(
             settings.bridge_token
@@ -245,6 +353,8 @@ class Settings:
         ):
             raise ValueError("argus_models 必须是模型标识符列表")
         settings.argus_prices = validate_argus_prices(settings.argus_prices)
+        settings._validate_user_sessions_configuration()
+        settings._validate_flora_configuration()
         if settings.argus_annotation_timeout < 60:
             raise ValueError("argus_annotation_timeout 不能小于 60 秒")
         if not 1 <= settings.argus_annotation_concurrency <= 64:
@@ -285,6 +395,150 @@ class Settings:
                 credentials.add(key)
         settings._validate_runtime_configuration()
         return settings
+
+    def _validate_user_sessions_configuration(self):
+        if not isinstance(self.user_sessions, dict):
+            raise ValueError("user_sessions 必须是对象")
+        if not self.user_sessions:
+            return
+        allowed = {
+            "enabled",
+            "login_nodes",
+            "control_dir",
+            "ssh_bin",
+            "sshpass_bin",
+            "connect_host",
+            "connect_hosts",
+            "port",
+            "session_ttl_seconds",
+            "connect_timeout_seconds",
+            "strict_host_key_checking",
+        }
+        unknown = set(self.user_sessions) - allowed
+        if unknown:
+            raise ValueError(
+                f"user_sessions 包含未知字段：{', '.join(sorted(unknown))}"
+            )
+        if not isinstance(self.user_sessions.get("enabled", False), bool):
+            raise ValueError("user_sessions.enabled 必须为布尔值")
+        nodes = self.user_sessions.get("login_nodes", ["cluster-login.example"])
+        if (
+            not isinstance(nodes, list)
+            or not 1 <= len(nodes) <= 20
+            or len(nodes) != len(set(nodes))
+            or any(
+                not isinstance(node, str)
+                or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9.-]{0,252}", node)
+                for node in nodes
+            )
+        ):
+            raise ValueError("user_sessions.login_nodes 必须是有效的唯一节点列表")
+        for key in ("control_dir", "ssh_bin", "sshpass_bin", "connect_host"):
+            if key in self.user_sessions and not isinstance(
+                self.user_sessions[key], str
+            ):
+                raise ValueError(f"user_sessions.{key} 必须是字符串")
+        connect_hosts = self.user_sessions.get("connect_hosts", {})
+        if not isinstance(connect_hosts, dict):
+            raise ValueError("user_sessions.connect_hosts 必须是对象")
+        for node, host in connect_hosts.items():
+            if node not in nodes:
+                raise ValueError("user_sessions.connect_hosts 包含未允许的登录节点")
+            if not isinstance(host, str) or not re.fullmatch(
+                r"[A-Za-z0-9][A-Za-z0-9.-]{0,252}", host
+            ):
+                raise ValueError("user_sessions.connect_hosts 主机地址无效")
+        for key, default, low, high in (
+            ("port", 22, 1, 65535),
+            ("session_ttl_seconds", 24 * 3600, 60, 7 * 24 * 3600),
+            ("connect_timeout_seconds", 20, 1, 120),
+        ):
+            value = self.user_sessions.get(key, default)
+            if type(value) is not int or not low <= value <= high:
+                raise ValueError(f"user_sessions.{key} 必须在 {low} 到 {high} 之间")
+        strict = self.user_sessions.get("strict_host_key_checking", "yes")
+        if strict not in {"yes", "accept-new", "no"}:
+            raise ValueError(
+                "user_sessions.strict_host_key_checking 必须为 yes、accept-new 或 no"
+            )
+
+    def _validate_flora_configuration(self):
+        if not isinstance(self.flora, dict):
+            raise ValueError("flora 必须是对象")
+        if not self.flora:
+            return
+        allowed = {
+            "enabled",
+            "src",
+            "python",
+            "srun",
+            "ffmpeg",
+            "ffprobe",
+            "model_cache",
+            "hf_home",
+            "hf_endpoint",
+            "partition",
+            "gpus",
+            "cpus_per_task",
+            "generation_timeout_seconds",
+            "timeout_seconds",
+            "profiles",
+        }
+        unknown = set(self.flora) - allowed
+        if unknown:
+            raise ValueError(f"flora 包含未知字段：{', '.join(sorted(unknown))}")
+        if not isinstance(self.flora.get("enabled", False), bool):
+            raise ValueError("flora.enabled 必须为布尔值")
+        for key in (
+            "src",
+            "python",
+            "srun",
+            "ffmpeg",
+            "ffprobe",
+            "model_cache",
+            "hf_home",
+            "hf_endpoint",
+            "partition",
+        ):
+            if key in self.flora and not isinstance(self.flora[key], str):
+                raise ValueError(f"flora.{key} 必须是字符串")
+        for key, default, low, high in (
+            ("gpus", 1, 1, 1),
+            ("cpus_per_task", 8, 1, 128),
+            ("generation_timeout_seconds", 900, 60, 3600),
+            ("timeout_seconds", 14400, 60, 7 * 24 * 3600),
+        ):
+            value = self.flora.get(key, default)
+            if type(value) is not int or not low <= value <= high:
+                raise ValueError(f"flora.{key} 必须在 {low} 到 {high} 之间")
+        profiles = self.flora.get("profiles", {})
+        if not isinstance(profiles, dict):
+            raise ValueError("flora.profiles 必须是 provider -> profile 对象")
+        for provider, spec in profiles.items():
+            if not isinstance(provider, str) or not provider:
+                raise ValueError("flora.profiles 包含空 Provider")
+            if not isinstance(spec, dict):
+                raise ValueError(f"flora.profiles[{provider!r}] 必须是对象")
+            if spec.get("profile") not in {"human", "yam", "dex", "tianji"}:
+                raise ValueError(f"flora.profiles[{provider!r}].profile 无效")
+            if type(spec.get("yam32", False)) is not bool:
+                raise ValueError(f"flora.profiles[{provider!r}].yam32 必须为布尔值")
+            camera_roles = spec.get("camera_roles", {})
+            if not isinstance(camera_roles, dict):
+                raise ValueError(
+                    f"flora.profiles[{provider!r}].camera_roles 必须是对象"
+                )
+            if set(camera_roles) - {"main", "left_wrist", "right_wrist"}:
+                raise ValueError(
+                    f"flora.profiles[{provider!r}].camera_roles 包含未知角色"
+                )
+            if not all(
+                isinstance(role, str) and isinstance(camera, str) and camera
+                for role, camera in camera_roles.items()
+            ):
+                raise ValueError(
+                    f"flora.profiles[{provider!r}].camera_roles 包含无效相机"
+                )
 
     def _validate_runtime_configuration(self):
         if not isinstance(self.profiles, dict):
