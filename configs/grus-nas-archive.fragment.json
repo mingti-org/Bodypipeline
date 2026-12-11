@@ -1,0 +1,20 @@
+{
+  "capture": {
+    "nas_archive": {
+      "enabled": true,
+      "transport": "ssh",
+      "root": "/mnt/orion/data/gyh/grus-capture",
+      "host": "172.30.80.1",
+      "user": "gyh",
+      "identity_file": "/home/wzq/.ssh/grus_orion_archive",
+      "known_hosts_file": "/home/wzq/Bodypipeline-next/configs/orion-archive.known_hosts",
+      "poll_seconds": 5,
+      "chunk_bytes": 8388608,
+      "local_cleanup": {
+        "mode": "preview",
+        "retention_hours": 24,
+        "interval_seconds": 1800
+      }
+    }
+  }
+}

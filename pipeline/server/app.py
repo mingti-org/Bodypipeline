@@ -236,6 +236,11 @@ def create_app(settings, background=True):
         authorize_upload(uid, request)
         return ingest.complete(uid)
 
+    @app.post("/device/uploads/{uid}/trash")
+    def trash_upload(uid: str, request: Request):
+        authorize_upload(uid, request)
+        return ingest.trash(uid)
+
     @app.get("/api/uploads")
     def uploads():
         rows = []

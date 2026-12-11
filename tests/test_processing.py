@@ -1,3 +1,4 @@
+from capture_artifacts import package_capture
 import hashlib
 import json
 import subprocess
@@ -21,13 +22,12 @@ def captured(settings_factory, duration=0.3):
             "instruction": "fold cloth",
             "idempotency_key": "capture-test",
             "local_root": "default",
-            "remote_target": "default",
         }
     )
     c.start(r["id"])
     time.sleep(duration)
     c.stop(r["id"])
-    r = c.keep(r["id"])
+    r = package_capture(c, r["id"])
     raw = Path(r["raw_root"])
     m = json.loads((raw.parent / "manifest.json").read_text())
     return raw, m

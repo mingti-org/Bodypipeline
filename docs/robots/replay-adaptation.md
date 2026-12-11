@@ -79,7 +79,7 @@ flowchart LR
 
 ## 验证及当前支持范围
 
-- 真实 Provider：AgileX ALOHA，复用已有工具；现场 puppet 回放曾由用户确认成功。本次抽离后的版本仅本地验证，待机器人开机再部署。
+- 真实 Provider：AgileX ALOHA 与 ARX X5，均复用已有工具。AgileX 现场 puppet 回放曾由用户确认成功；ARX 接入目前仅完成离线验证，驱动模式衔接和真机验证见 [ARX 回放](arx-replay.md)。
 - 离线 Provider：AgileX 格式模拟，打印进度，不导入 ROS 或调用硬件。
 - 扩展性 fixture：测试中注册三轴机器人，使用 JSON `.traj`、非均匀时间戳、自定义进度协议，经相同 Client API 完成任务；fixture 不注册到产品，不宣称 ARX 或其他真机已适配。
 - 回归覆盖：型号不匹配、未知/缺省 Provider、禁用能力、模拟能力限制、跨版本缓存隔离、非 HDF5 文件浏览、无 source_arms 的新 Provider、幂等任务、旧 AgileX 数值映射/停止/恢复。

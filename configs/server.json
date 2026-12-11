@@ -6,8 +6,19 @@
     "agilex_aloha": {
       "profile_path": "configs/agilex-aloha-v2.json",
       "provider": "agilex",
-      "raw_formats": ["agilex_joint_camera_hdf5_v1", "agilex_timestamped_directory_v1"],
+      "raw_formats": [
+        "agilex_joint_camera_hdf5_v1",
+        "agilex_timestamped_directory_v1"
+      ],
       "accepted_capture_profile_hashes": []
+    },
+    "arx_x5": {
+      "profile_path": "configs/arx-x5-direct-teaching.json",
+      "provider": "arx",
+      "raw_formats": [
+        "arx_direct_teaching_hdf5_v1"
+      ],
+      "label": "ARX 方舟 X5 双臂"
     }
   },
   "default_profile": "agilex_aloha",

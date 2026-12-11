@@ -1,0 +1,77 @@
+{
+  "schema_version": 1,
+  "name": "ARX X5 · 2025",
+  "robot_types": [
+    "arx_x5",
+    "ARX_X5"
+  ],
+  "urdf": "x5_2025.urdf",
+  "mesh_root": "/home/gzq/ARXroboticsX/ARX_Model/X5/X5A",
+  "notes": [
+    "位置依据 X5 2025 控制器模型计算；外观采用 X5A 网格，存在尺寸差异。",
+    "双臂分开展示；坐标分别相对于各自基座，基座间安装位置尚未标定。",
+    "轨迹跟踪 link6 法兰原点；工具偏移与夹爪开度尚未标定，夹爪仅显示原始反馈。"
+  ],
+  "instances": [
+    {
+      "id": "left",
+      "label": "左臂",
+      "display_offset": [
+        0,
+        0.4,
+        0
+      ],
+      "calibrated": false,
+      "joint_map": {
+        "joint1": "left_joint_1",
+        "joint2": "left_joint_2",
+        "joint3": "left_joint_3",
+        "joint4": "left_joint_4",
+        "joint5": "left_joint_5",
+        "joint6": "left_joint_6"
+      },
+      "tool": {
+        "link": "link6",
+        "offset": [
+          0,
+          0,
+          0
+        ],
+        "label": "法兰"
+      },
+      "telemetry": [
+        "left_gripper"
+      ]
+    },
+    {
+      "id": "right",
+      "label": "右臂",
+      "display_offset": [
+        0,
+        -0.4,
+        0
+      ],
+      "calibrated": false,
+      "joint_map": {
+        "joint1": "right_joint_1",
+        "joint2": "right_joint_2",
+        "joint3": "right_joint_3",
+        "joint4": "right_joint_4",
+        "joint5": "right_joint_5",
+        "joint6": "right_joint_6"
+      },
+      "tool": {
+        "link": "link6",
+        "offset": [
+          0,
+          0,
+          0
+        ],
+        "label": "法兰"
+      },
+      "telemetry": [
+        "right_gripper"
+      ]
+    }
+  ]
+}

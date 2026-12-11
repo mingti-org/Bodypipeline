@@ -1,0 +1,46 @@
+{
+  "root": ".runtime/server",
+  "processing_mode": "real",
+  "auto_process": false,
+  "profiles": {
+    "agilex_aloha": {
+      "profile_path": "configs/agilex-aloha-v2.json",
+      "provider": "agilex",
+      "raw_formats": [
+        "agilex_joint_camera_hdf5_v1",
+        "agilex_timestamped_directory_v1"
+      ],
+      "accepted_capture_profile_hashes": []
+    },
+    "arx_x5": {
+      "profile_path": "configs/arx-x5-direct-teaching.json",
+      "provider": "arx",
+      "raw_formats": [
+        "arx_direct_teaching_hdf5_v1"
+      ],
+      "label": "ARX 方舟 X5 双臂"
+    }
+  },
+  "default_profile": "agilex_aloha",
+  "viewer_origin": "http://127.0.0.1:8082",
+  "devices": [
+    {
+      "robot_id": "robot-001",
+      "project_id": "teleop",
+      "token_env": "AGILEX_DEVICE_TOKEN",
+      "targets": [
+        "default"
+      ],
+      "profile": "agilex_aloha"
+    },
+    {
+      "robot_id": "arx-x5-001",
+      "project_id": "teleop",
+      "token_env": "ARX_DEVICE_TOKEN",
+      "targets": [
+        "default"
+      ],
+      "profile": "arx_x5"
+    }
+  ]
+}

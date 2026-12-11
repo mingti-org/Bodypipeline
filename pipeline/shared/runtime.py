@@ -18,6 +18,7 @@ class RobotRuntime:
     provider: str
     raw_formats: tuple[str, ...]
     accepted_capture_profile_hashes: tuple[str, ...] = ()
+    label: str | None = None
 
     @property
     def robot_type(self) -> str:
@@ -36,4 +37,5 @@ class RobotRuntime:
             "raw_formats": list(self.raw_formats),
             "profile_hash": self.profile_hash,
             "profile_id": self.profile.get("id"),
+            "label": self.label or self.robot_type,
         }

@@ -1,0 +1,27 @@
+{
+  "capture": {
+    "inference": {
+      "policy_start": {
+        "cwd": "/mnt/data0/arx_rlt/work/enactive-rlt-paper-warmup-20261117",
+        "command": [
+          "/home/gzq/Enactive/.venv/bin/python",
+          "-m",
+          "cli",
+          "--repo",
+          "/mnt/data0/arx_rlt/work/enactive-rlt-paper-warmup-20261117",
+          "online",
+          "server",
+          "{checkpoint}",
+          "--port",
+          "9998",
+          "--cuda",
+          "0",
+          "--inference-runtime",
+          "scripts/configs/inference/bf16_compute.yaml",
+          "--disable-rtc",
+          "--no-snapshots"
+        ]
+      }
+    }
+  }
+}

@@ -1,0 +1,26 @@
+{
+  "capture": {
+    "inference": {
+      "training": {
+        "runtime_template": {
+          "paper_warmup": {
+            "cwd": "/mnt/data0/arx_rlt/work/enactive-rlt-paper-warmup-20261117",
+            "config": "/home/wzq/Bodypipeline-next/configs/arx-rlt-paper-warmup.yaml",
+            "minimum_free_gpu_mib": 18000,
+            "gpu_index": 0,
+            "environment": {
+              "ENACTIVE_RAY_INCLUDE_DASHBOARD": "0",
+              "ENACTIVE_RAY_NUM_CPUS": "8",
+              "NO_ALBUMENTATIONS_UPDATE": "1",
+              "GIT_CONFIG_COUNT": "2",
+              "GIT_CONFIG_KEY_0": "safe.directory",
+              "GIT_CONFIG_VALUE_0": "/mnt/data0/arx_rlt/work/enactive-rlt-paper-warmup-20261117",
+              "GIT_CONFIG_KEY_1": "safe.directory",
+              "GIT_CONFIG_VALUE_1": "/mnt/data0/arx_rlt/work/enactive-rlt-paper-warmup-20261117/third_party/RLinf"
+            }
+          }
+        }
+      }
+    }
+  }
+}

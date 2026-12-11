@@ -8,6 +8,7 @@ import shutil
 import threading
 from pathlib import Path
 
+from pipeline.shared.capture_formats import CAPTURE_FILENAME, SINGLE_FILE_HDF5_FORMATS
 from pipeline.shared.collections import collection_metadata, dataset_name
 from pipeline.shared.core import (
     DomainError,
@@ -20,7 +21,6 @@ from pipeline.shared.core import (
     now,
     safe_relative,
 )
-from pipeline.shared.hdf5 import AGILEX_HDF5_FILENAME, AGILEX_HDF5_FORMAT
 
 from .providers import RobotRuntime, RuntimeCatalog
 from .storage import ROBOT_LAYOUT, prepare_storage, robot_type, storage_path
@@ -85,7 +85,7 @@ class IngestService:
         ):
             raise DomainError("无效文件清单", 400)
         names, total = set(), 0
-        hdf5_capture = m.get("raw_format") == AGILEX_HDF5_FORMAT
+        hdf5_capture = m.get("raw_format") in SINGLE_FILE_HDF5_FORMATS
         if hdf5_capture and len(files) != 1:
             raise DomainError("HDF5 采集包必须且只能包含一个文件", 400)
         for f in files:
@@ -93,10 +93,8 @@ class IngestService:
                 raise DomainError("无效文件字段", 400)
             path = safe_relative(f["path"])
             if hdf5_capture:
-                if path != AGILEX_HDF5_FILENAME or path in names:
-                    raise DomainError(
-                        f"HDF5 采集包文件必须为 {AGILEX_HDF5_FILENAME}", 400
-                    )
+                if path != CAPTURE_FILENAME or path in names:
+                    raise DomainError(f"HDF5 采集包文件必须为 {CAPTURE_FILENAME}", 400)
             elif not path.startswith("episode0/") or path in names:
                 raise DomainError("文件必须位于 episode0 且不能重复", 400)
             names.add(path)
@@ -394,6 +392,28 @@ class IngestService:
             row.update(
                 state="COMMITTED", committed_at=now(), raw_path=str(final / "data")
             )
+            self.store.put("upload", uid, row)
+            return row
+
+    def trash(self, uid):
+        with self.lock:
+            row = self.store.get("upload", uid)
+            if row["state"] == "TRASHED":
+                return row
+            if row["state"] != "COMMITTED":
+                raise DomainError("仅已完成的上传可以移入回收站")
+            source = self.final_dir(row)
+            target = storage_path(self.settings, row, "raw", "trash/" + uid)
+            target.parent.mkdir(parents=True, exist_ok=True)
+            if source.exists():
+                if target.exists():
+                    raise DomainError("回收站已有该上传，未覆盖")
+                os.rename(source, target)
+                fsync_dir(target.parent)
+            elif not target.exists():
+                raise DomainError("上传目录和回收记录均不存在")
+            row.update(state="TRASHED", trash_path=str(target), trashed_at=now(),
+                       raw_path=str(target / "data"))
             self.store.put("upload", uid, row)
             return row
 

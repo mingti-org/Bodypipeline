@@ -131,7 +131,6 @@ def test_capture_and_replay_share_one_owner(replay_setup):
             idempotency_key="capture-1",
             instruction="task",
             local_root="default",
-            remote_target="default",
         )
     )
     replay.start("data", path.name, "request-001")

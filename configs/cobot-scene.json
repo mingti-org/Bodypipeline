@@ -1,0 +1,16 @@
+{
+  "schema_version": 1,
+  "name": "Cobot Piper 双臂",
+  "robot_types": ["agilex_aloha"],
+  "urdf": "/home/agilex/piper_ros/install/piper_description/share/piper_description/urdf/piper_no_gripper_description.urdf",
+  "mesh_root": "/home/agilex/piper_ros/install/piper_description/share/piper_description",
+  "instances": [
+    {"id": "left", "label": "左臂", "display_offset": [-0.28, 0, 0],
+     "joint_map": {"joint1":"left_joint_1","joint2":"left_joint_2","joint3":"left_joint_3","joint4":"left_joint_4","joint5":"left_joint_5","joint6":"left_joint_6"},
+     "tool": {"link":"link6","label":"左臂工具参考点"}},
+    {"id": "right", "label": "右臂", "display_offset": [0.28, 0, 0],
+     "joint_map": {"joint1":"right_joint_1","joint2":"right_joint_2","joint3":"right_joint_3","joint4":"right_joint_4","joint5":"right_joint_5","joint6":"right_joint_6"},
+     "tool": {"link":"link6","label":"右臂工具参考点"}}
+  ],
+  "notes": ["双臂以独立局部坐标显示，未配置双臂外参。夹爪开度由关节表显示。"]
+}

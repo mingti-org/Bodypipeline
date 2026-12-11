@@ -59,3 +59,18 @@ def test_password_environment_does_not_relax_service_tokens(monkeypatch):
     settings = Settings.load("client")
     assert settings.login_password == "test-browser-password"
     assert settings.token != "test-browser-password"
+
+
+def test_internal_browser_auth_opens_client_without_access_key(settings_factory):
+    settings = settings_factory(browser_auth="none")
+    with TestClient(create_app(settings, background=False)) as http:
+        assert http.get("/api/auth/options").json()["mode"] == "none"
+        assert http.get("/api/config").status_code == 200
+        assert http.get("/api/capture-status").status_code == 200
+        assert (
+            http.post(
+                "/api/internal/recordings/not-a-session/status",
+                json={"session_id": "not-a-session"},
+            ).status_code
+            == 401
+        )

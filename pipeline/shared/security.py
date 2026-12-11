@@ -8,6 +8,7 @@ from fastapi import FastAPI, Request
 from fastapi.responses import HTMLResponse, JSONResponse
 
 from .core import DomainError
+from .atlas_auth import AtlasAuth, LOGIN_NODES, SESSION_AGE
 
 VIEWER_LOGIN_PAGE = """<!doctype html>
 <html lang="zh-CN"><head><meta charset="utf-8">
@@ -79,8 +80,13 @@ form.addEventListener("submit", async (event) => {
 </script></body></html>"""
 
 
-def install_security(app: FastAPI, settings, device_prefix: str | None = None):
+def install_security(app: FastAPI, settings, device_prefix: str | None = None,
+                     *, machine_prefix: str | None = None, machine_token: str = ""):
     cookie_name = f"pipeline_{settings.role}"
+    atlas = AtlasAuth() if settings.browser_auth == "atlas" else None
+    app.state.atlas_auth = atlas
+    if atlas:
+        cookie_name = "arclient_session"
     login_password = settings.login_password or settings.token
     cookie_key = (
         hmac.new(
@@ -93,6 +99,8 @@ def install_security(app: FastAPI, settings, device_prefix: str | None = None):
     )
 
     def valid_cookie(value):
+        if atlas:
+            return bool(atlas.resolve(value))
         try:
             expiry, signature = value.split(".", 1)
             expected = hmac.new(
@@ -114,6 +122,12 @@ def install_security(app: FastAPI, settings, device_prefix: str | None = None):
         """Return (authorised, cookie_only)."""
 
         bearer = request.headers.get("authorization", "").removeprefix("Bearer ")
+        if machine_prefix and request.url.path.startswith(machine_prefix):
+            return (bool(machine_token and bearer and hmac.compare_digest(bearer, machine_token)), False)
+        if settings.browser_auth == "none":
+            # Internal deployments can expose browser endpoints without a
+            # human access key. Machine-only endpoints were handled above.
+            return True, False
         is_device = bool(device_prefix and request.url.path.startswith(device_prefix))
         key = settings.token
         token_ok = (
@@ -129,6 +143,16 @@ def install_security(app: FastAPI, settings, device_prefix: str | None = None):
                     break
         cookie_ok = not is_device and valid_cookie(request.cookies.get(cookie_name))
         return token_ok or cookie_ok, cookie_ok and not token_ok
+
+    def authorize_websocket(socket):
+        authorised, cookie_only = credentials(socket)
+        if not authorised:
+            return False
+        origin = socket.headers.get("origin")
+        expected = ("https" if socket.url.scheme == "wss" else "http") + "://" + socket.url.netloc
+        return origin == expected if cookie_only or origin else True
+
+    app.state.authorize_websocket = authorize_websocket
 
     @app.middleware("http")
     async def auth(request: Request, call_next):
@@ -181,8 +205,34 @@ def install_security(app: FastAPI, settings, device_prefix: str | None = None):
                 "/",
                 "/healthz",
                 "/api/login",
+                "/api/auth/options",
+                "/assets/arclient.css",
+                "/assets/arclient-mark.svg",
+                "/assets/arclient-cover.png",
                 "/assets/app.js",
+                "/assets/client-trace.js",
+                "/assets/client-trace.css",
+                "/assets/trace-scene.js",
+
+                "/assets/client-trajectory.js",
+                "/assets/robot-scene.js",
+                "/assets/robot-kinematics.js",
+                "/assets/client-trajectory.css",
+                "/assets/three.module.min.js",
+                "/assets/three.core.min.js",
+                "/assets/OrbitControls.js",
+                "/assets/THREE-LICENSE.txt",
+
                 "/assets/client-replay.js",
+                "/assets/client-inference.js",
+                "/assets/client-loss.js",
+                "/assets/client-inference-tabs.js",
+                "/assets/client-robot-controls.js",
+                "/assets/client-robot-controls.css",
+                "/assets/client-inference-layout.css",
+                "/assets/client-rollout.js",
+                "/assets/client-rollout.css",
+                "/assets/client-video.js",
                 "/assets/style.css",
                 "/assets/report.js",
                 "/assets/report.css",
@@ -218,6 +268,15 @@ def install_security(app: FastAPI, settings, device_prefix: str | None = None):
 
     attempts = {}
 
+    @app.get("/api/auth/options")
+    def auth_options():
+        mode = "atlas" if atlas else settings.browser_auth
+        return {"mode": mode, "nodes": LOGIN_NODES if atlas else []}
+
+    @app.get("/api/auth/session")
+    def auth_session(request: Request):
+        return {"user": atlas.resolve(request.cookies.get(cookie_name)) if atlas else None}
+
     @app.post("/api/login")
     async def login(request: Request):
         # Do not expose credentials in URLs, logs, localStorage, or HTML.
@@ -242,6 +301,15 @@ def install_security(app: FastAPI, settings, device_prefix: str | None = None):
         if len(attempts) > 10000:
             attempts.clear()
         attempts[address] = recent + [time.time()]
+        if atlas:
+            identity = await atlas.authenticate(body)
+            token = atlas.issue(identity, request.cookies.get(cookie_name))
+            attempts.pop(address, None)
+            response = JSONResponse({"ok": True, "user": identity})
+            response.set_cookie(cookie_name, token, httponly=True, secure=settings.cookie_secure,
+                                samesite="strict", max_age=SESSION_AGE)
+            response.delete_cookie(f"pipeline_{settings.role}")
+            return response
         if (
             not isinstance(body, dict)
             or not isinstance(body.get("token"), str)
@@ -267,7 +335,9 @@ def install_security(app: FastAPI, settings, device_prefix: str | None = None):
         return response
 
     @app.post("/api/logout")
-    def logout():
+    def logout(request: Request):
+        if atlas:
+            atlas.revoke(request.cookies.get(cookie_name))
         response = JSONResponse({"ok": True})
         response.delete_cookie(cookie_name)
         return response

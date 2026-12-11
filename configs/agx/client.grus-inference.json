@@ -1,0 +1,109 @@
+{
+  "mode": "ros2",
+  "root": "/home/agilex/bodypipeline/client",
+  "local_roots": {
+    "robot-data": "/home/agilex/bodypipeline/captures"
+  },
+  "server_url": "http://100.64.0.71:8081",
+  "bridge_url": "http://127.0.0.1:8090",
+  "profile_path": "/home/agilex/bodypipeline/releases/hdf5-20261018-095449/configs/agilex-aloha-agx-v2.json",
+  "min_free_bytes": 10737418240,
+  "robot_id": "agx-001",
+  "project_id": "teleop",
+  "capture_backend": "agilex_ros2",
+  "replay": {
+    "provider": "agilex_tool",
+    "enabled": true
+  },
+  "capture": {
+    "visualization": {
+      "description": "/home/agilex/bodypipeline/releases/grus-inference-20261208/configs/cobot-scene.json"
+    },
+    "inference": {
+      "provider": "cobot",
+      "dashboard_url": "http://127.0.0.1:18184",
+      "policy_url": "http://127.0.0.1:18185",
+      "policy_start": {
+        "cwd": "/home/agilex/grus-rlt-sync-20261208/agx-integration",
+        "command": [
+          "/home/agilex/rlt-p9-e016a9b-standby/.venv-train/bin/python",
+          "/home/agilex/bodypipeline/releases/grus-inference-20261208/scripts/agx_policy_server.py",
+          "{checkpoint}"
+        ],
+        "log_path": "/home/agilex/bodypipeline/logs/grus-inference-policy.log"
+      },
+      "cobot": {
+        "checkpoint": "/home/agilex/shy/cobot-rlt-assets/cobot-rlt-bf16-zero2-5613",
+        "checkpoint_roots": [
+          "/home/agilex/shy/cobot-rlt-assets",
+          "/home/agilex/ckpts"
+        ],
+        "rlt": {
+          "cwd": "/home/agilex/grus-rlt-sync-20261208/agx-rlt-residual",
+          "python": "/home/agilex/rlt-p9-e016a9b-standby/.venv-train/bin/python",
+          "config": "/home/agilex/bodypipeline/config/cobot_blue_green_residual.yaml",
+          "supervisor_port": 18181,
+          "unit": "bodypipeline-rlt-cobot.service",
+          "label": "蓝绿方块 · 残差 Actor"
+        },
+        "instruction": "Place the blue cube on the green cube.",
+        "default_horizon": 25,
+        "executor_unit": "bodypipeline-cobot-inference.service",
+        "executor_port": 18184,
+        "robot_config": "/home/agilex/bodypipeline/config/cobot-inference.new-runtime.robot.yaml",
+        "inference_output": "/home/agilex/bodypipeline/inference-cobot-20261208",
+        "sync_command": "/home/agilex/cobot-dagger/bin/cobot",
+        "executor_runtime": "/home/agilex/grus-rlt-sync-20261208/enactive-inference-3ef594a-20261210",
+        "executor_python": "/home/agilex/rlt-p9-e016a9b-standby/.venv-train/bin/python"
+      },
+      "backends": {
+        "enactive": {},
+        "phyai": {}
+      },
+      "default_backend": "enactive",
+      "phyai_engine_command": [
+        "/home/agilex/bodypipeline/releases/grus-inference-20261208/scripts/phyai-engine"
+      ]
+    },
+    "rollout": {
+      "enabled": true,
+      "provider": "cobot_bridge",
+      "publish_hdf5": true
+    },
+    "joint_snapshot": "/home/agilex/bodypipeline/client/cobot-joints.json",
+    "inference_trace": {
+      "enabled": true,
+      "provider": "enactive_cobot_journal",
+      "dashboard_url": "http://127.0.0.1:18184",
+      "allowed_roots": [
+        "/home/agilex/bodypipeline/inference-cobot-20261208"
+      ]
+    },
+    "arm_controls": {
+      "prepare": false,
+      "reset": true
+    },
+    "agilex_device_startup": {
+      "camera": "/home/agilex/aloha_capture_app/scripts/start_camera.sh",
+      "piper": "/home/agilex/aloha_capture_app/scripts/start_piper.sh",
+      "recorder": "/home/agilex/aloha_capture_app/scripts/start_capture_service.sh",
+      "recorder_profile": "dagger",
+      "can_interfaces": {
+        "can_left_front": 1000000,
+        "can_left_rear": 1000000,
+        "can_right_front": 1000000,
+        "can_right_rear": 1000000,
+        "can0": 500000
+      }
+    },
+    "switch_control_modes": true,
+    "cobot_control_modes": {
+      "runtime_dir": "/home/agilex/cobot-dagger/run",
+      "feedback_topics": [
+        "/puppet/joint_left",
+        "/puppet/joint_right"
+      ]
+    }
+  },
+  "browser_auth": "none"
+}

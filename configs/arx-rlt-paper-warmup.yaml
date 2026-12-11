@@ -1,0 +1,115 @@
+# Staged Grus runtime. Prepare-only launch waits for an explicit VLA episode start.
+run:
+  intent: train
+algorithm:
+  name: rlt_ac
+  td_mode: chunk
+  gamma: 0.99
+  tau: 0.005
+  lr: 0.0001
+  actor_lr: 0.0001
+  critic_lr: 0.0001
+  critic_lr_schedule: {type: constant}
+  actor_mlp: [256, 256]
+  critic_mlp: [256, 256]
+  critic_input_projection:
+    z_dim: 128
+    action_dim: 128
+    proprio_dim: 32
+  mlp_activation: relu
+  actor_agg_q: min
+  q_weight: 0.05
+  bc_weight: 30.6
+  actor_weight_schedule:
+    enable: true
+    update_unit: critic_updates
+    warmup_updates: 3000
+    ramp_updates: 8000
+    warmup_bc_weight: 30.6
+    online_bc_weight: 12.25
+    warmup_q_weight: 0.05
+    online_q_weight: 0.5
+  reference_dropout_prob: 0.5
+  clip_grad: 10.0
+  action_std:
+  - 0.002
+  - 0.002
+  - 0.002
+  - 0.002
+  - 0.002
+  - 0.002
+  - 0.002
+  - 0.002
+  - 0.002
+  - 0.002
+  - 0.002
+  - 0.002
+  - 0.002
+  - 0.002
+  action_encoding:
+    version: chunk_anchor_v1
+    output_activation: identity
+    joint_delta_scale:
+    - 0.3
+    - 0.3
+    - 0.3
+    - 0.3
+    - 0.3
+    - 0.3
+    - 0.3
+    - 0.3
+    - 0.3
+    - 0.3
+    - 0.3
+    - 0.3
+    gripper_ranges_rad:
+    - - -2.8
+      - 0.1
+    - - -2.8
+      - 0.1
+model:
+  model_path: /mnt/data0/arx_ckpts/train_pi05_sft_rlt_arx_x5_16845a42_e12_g8_b16_pi05base_trainrtc_20261105/checkpoint-9639
+  precision: bf16
+rollout:
+  mode: train
+  chunk_size: 25
+env:
+  backend: arx
+  arx:
+    mode: executor
+    motion_enabled: true
+    instruction: Pick up the screw and insert it.
+    max_episode_steps: 1200
+    dashboard_port: 18097
+    executor_url: http://127.0.0.1:8080
+    request_timeout: 30.0
+    robot_config: /mnt/data0/arx_rlt/work/enactive/scripts/configs/robots/arx__ac_one_30hz_jazzy.yaml
+training:
+  output_dir: /home/wzq/Bodypipeline-next/outputs/paper-warmup
+  experiment_name: arx_x5_9639_vla_warmup
+  seed: 1234
+  replay_mode: mixed
+  replay_scope: insertion_v1
+  replay_stride: 5
+  utd_ratio: 5
+  vla_warmup:
+    schema: replay_chunks_critic_updates_v1
+    min_replay_records: 1000
+    actor_enable_after_critic_updates: 3000
+    warmup_post_collect_updates: 3000
+  min_replay_episodes: 1
+  replay_episodes: 200
+  batch_size: 256
+  updates_per_episode: 160
+  critic_actor_ratio: 2
+  save_video: false
+  tracking_backend: local
+  defer_environment_claim: true
+  max_episodes: -1
+  actor_execution_guard:
+    max_joint_step_rad: 0.1
+    max_gripper_step_rad: 3.0
+    max_gripper_second_diff_rad: 6.0
+    max_joint_anchor_error_rad: 0.1
+    max_gripper_anchor_error_rad: 3.0
+  ray_tmp_root: /mnt/data0/rlray

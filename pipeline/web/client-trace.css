@@ -1,0 +1,45 @@
+.trace-panel { overflow: hidden; }
+.trace-title { display:flex;gap:10px;align-items:center;flex-wrap:wrap; }
+.trace-title h2 {margin:0;}
+.trace-title .badge.is-live { color:#19765a; background:#e9f6f0; }
+.trace-toolbar {padding:12px 20px;display:flex;align-items:center;gap:10px;flex-wrap:wrap;border-bottom:1px solid var(--line);}
+.trace-toolbar select {flex:1;min-width:min(240px,100%);max-width:500px;margin:0;}
+.trace-toolbar label {margin:0;display:flex;align-items:center;gap:6px;font-size:12px;}
+.trace-toolbar input[type=checkbox] {width:auto;margin:0;}
+.trace-toolbar a {text-decoration:none;font-size:12px;}
+.trace-info {margin:0;padding:10px 20px;font-size:12px;color:#79889c;overflow-wrap:anywhere;}
+.trace-metrics {display:grid;grid-template-columns:repeat(6,minmax(0,1fr));border-top:1px solid var(--line);border-bottom:1px solid var(--line);}
+.trace-metrics div {padding:14px 16px;border-right:1px solid var(--line);display:grid;gap:8px;}
+.trace-metrics span {font-size:10px;color:#8290a3;}
+.trace-metrics strong {font:600 17px ui-monospace,monospace;color:#30455f;}
+.trace-world {height:400px;position:relative;overflow:hidden;background:#f3f6fb;}
+.trace-world canvas {width:100%;height:100%;display:block;touch-action:none;}
+.trace-empty {position:absolute;top:45%;left:10%;right:10%;text-align:center;color:#65768a;font-size:13px;pointer-events:none;}
+.trace-legend {display:flex;gap:16px;flex-wrap:wrap;padding:12px 20px;font-size:12px;background:#f9fbfe;}
+.trace-legend span::before {content:'';display:inline-block;width:16px;height:3px;margin:0 6px 3px 0;background:currentColor;}
+.trace-legend .actual {color:#4287e6;} .trace-legend .command {color:#ef9141;} .trace-legend .policy {color:#98a3b3;} .trace-legend .error {color:#dc5266;}
+.trace-timebar {display:flex;gap:12px;padding:14px 20px;align-items:center;flex-wrap:wrap;background:#f7f9fc;border-block:1px solid var(--line);}
+.trace-timebar input {flex:1;min-width:120px;width:auto;padding:0;}
+.trace-timebar output {font:12px ui-monospace,monospace;min-width:240px;color:#506279;}
+.trace-heatmap {padding:16px 20px;}
+.trace-heatmap canvas {display:block;width:100%;cursor:crosshair;}
+.trace-heatmap h3 {margin:0 0 10px;font-size:13px;}
+.trace-plots {display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:12px;padding:0 20px 20px;}
+.trace-plot {border:1px solid #e4ebf4;border-radius:5px;min-width:0;padding:10px;background:#fff;}
+.trace-plot strong {font-size:11px;color:#506279;}
+.trace-plot output {display:block;font:10px/1.6 ui-monospace,monospace;color:#8190a1;margin:4px 0;white-space:pre-wrap;}
+.trace-plot canvas {display:block;width:100%;height:118px;cursor:crosshair;}
+.trace-note {padding:10px 20px;font-size:11px;line-height:1.8;color:#8190a1;margin:0;}
+.trace-details {margin:0 20px 16px;font-size:12px;color:#5c6f86;}
+.trace-details summary {padding:8px 0;}
+@media(max-width:1000px){.trace-metrics{grid-template-columns:repeat(3,minmax(0,1fr));}.trace-metrics strong{font-size:14px;}}
+@media(max-width:600px){.trace-plots{grid-template-columns:1fr;padding-inline:10px;}.trace-metrics div{padding:10px 8px;}.trace-world{height:320px;}.trace-toolbar,.trace-timebar,.trace-legend,.trace-heatmap{padding-inline:12px;}.trace-timebar output{min-width:0;width:100%;}.trace-toolbar button{font-size:11px;padding:8px;}}
+
+.trace-reference-controls {display:flex;align-items:end;flex-wrap:wrap;gap:12px;padding:16px 20px;background:#f4faf8;border-top:1px solid var(--line);}
+.trace-reference-controls>div {flex:1;min-width:min(290px,100%);}
+.trace-reference-controls label {font-size:12px;margin:0 0 7px;color:#3d6c65;}
+.trace-reference-controls select {width:100%;margin:0;}
+.trace-reference-controls .trace-reference-visible {display:flex;align-items:center;gap:6px;margin:0;padding:10px 0;}
+.trace-reference-visible input {width:auto;margin:0;}
+.trace-legend .reference-left {color:#16a085;}.trace-legend .reference-right {color:#9671d6;}
+@media(max-width:600px){.trace-reference-controls{padding:12px;}.trace-reference-controls button{font-size:11px;padding:8px;}}

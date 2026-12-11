@@ -1,63 +1,78 @@
 <!doctype html>
 <html lang="zh-CN">
   <head>
+    <meta name="arclient-ui-build" content="20261209-internal-no-access-key-1" />
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width,initial-scale=1" />
-    <title>BodyPipeline · 具身数据工作台</title>
-    <link rel="stylesheet" href="/assets/style.css" />
-    <script src="/assets/client-replay.js" defer></script>
-    <script src="/assets/app.js" defer></script>
+    <title>Arclient · Imply</title>
+    <meta name="theme-color" content="#08090c" />
+    <link rel="icon" type="image/svg+xml" href="/assets/arclient-mark.svg" />
+    <link rel="stylesheet" href="/assets/style.css?v=20261122-capture-records-1" />
+    <link rel="stylesheet" href="/assets/client-inference-layout.css?v=20261201-rlt-progress-1" />
+    <script src="/assets/client-replay.js?v=20261104-shared-arm" defer></script>
+    <script src="/assets/client-video.js?v=20261026-http-download" defer></script>
+    <link rel="stylesheet" href="/assets/client-rollout.css?v=20261120-rollout-path-1" />
+    <script src="/assets/client-rollout.js?v=20261122-controls-1" defer></script>
+    <script src="/assets/client-inference-tabs.js?v=20261104-rtc-tabs" defer></script>
+    <script src="/assets/client-loss.js?v=20261201-loss-detail-nav-1" defer></script>
+    <script src="/assets/client-inference.js?v=20261208-agx-enable" defer></script>
+    <link rel="stylesheet" href="/assets/client-trajectory.css?v=20261103" />
+    <script src="/assets/client-trajectory.js?v=20261103" defer></script>
+    <link rel="stylesheet" href="/assets/client-trace.css?v=20261103" />
+    <script src="/assets/client-trace.js?v=20261119-appearance-1" defer></script>
+    <link rel="stylesheet" href="/assets/client-robot-controls.css?v=20261208-agx-modes" />
+    <script src="/assets/client-robot-controls.js?v=20261208-agx-modes" defer></script>
+    <script src="/assets/app.js?v=20261209-internal-no-access-key-1" defer></script>
+    <link rel="stylesheet" href="/assets/arclient.css?v=20261120-cobrand-3" />
   </head>
   <body>
-    <div id="login-view" class="login-shell">
-      <section class="login-card">
-        <div class="brand">
-          <span class="brand-icon">B</span> BodyPipeline
-          <span class="muted">/ DATA WORKSPACE</span>
-        </div>
-        <p class="eyebrow">LOCAL FIRST · ROBOT READY</p>
-        <h1>从一次示教，<br />到可追溯的数据。</h1>
-        <p class="muted">
-          连接采集工作台或中心数据服务。默认不启动任何机器人设备。
-        </p>
-        <form id="login-form">
-          <label for="token">服务访问密钥</label
-          ><input
-            id="token"
-            type="password"
-            required
-            autocomplete="off"
-            placeholder="输入管理员配置的访问密钥"
-          /><button class="primary" type="submit">
-            进入工作台 <span>→</span>
-          </button>
-        </form>
-        <p id="login-error" role="alert"></p>
-      </section>
+    <div id="login-view" class="login-shell" hidden>
+      <header class="login-header">
+        <div class="imply-signature"><strong>Imply</strong><span>ROBOTICS WORKSPACE</span></div>
+        <a class="server-link" href="/" data-workspace-server-link hidden target="_blank" rel="noopener noreferrer" aria-label="打开 Imply Server（新标签页）"><svg viewBox="0 0 24 24" aria-hidden="true"><rect x="4" y="3" width="16" height="7" rx="2"/><rect x="4" y="14" width="16" height="7" rx="2"/><path d="M8 6.5h.01M8 17.5h.01M12 6.5h5M12 17.5h5"/></svg><span>Server</span></a>
+      </header>
+      <div class="login-main">
+        <section class="login-access" aria-labelledby="login-title">
+          <div class="login-title"><img src="/assets/arclient-mark.svg" alt="" width="62" height="62" /><h1 id="login-title">Arclient</h1></div>
+          <p class="login-description" id="login-description">使用 H800 SSH 账号登录工作台</p>
+          <form id="login-form">
+            <div id="login-username-field"><label for="username">用户名</label><input id="username" name="username" autocomplete="username" autocapitalize="none" spellcheck="false" maxlength="64" required /></div>
+            <label for="password" id="login-password-label">密码</label><input id="password" name="password" type="password" autocomplete="current-password" maxlength="512" required />
+            <fieldset id="login-node-field"><legend>登录节点</legend><div class="login-nodes" id="login-nodes"><label><input type="radio" name="node" value="h800-node11" checked><span>node11</span></label><label><input type="radio" name="node" value="h800-node12"><span>node12</span></label><label><input type="radio" name="node" value="h800-node13"><span>node13</span></label><label><input type="radio" name="node" value="h800-node14"><span>node14</span></label><label><input type="radio" name="node" value="h800-node15"><span>node15</span></label><label><input type="radio" name="node" value="h800-node16"><span>node16</span></label></div></fieldset>
+            <p id="login-error" role="alert"></p>
+            <button class="login-submit" id="login-submit" type="submit" disabled>正在连接…</button>
+          </form>
+        </section>
+      </div>
+      <footer class="login-footer"><span>Imply · 从示教到智能</span><span>ARX ROBOTICS CLIENT</span></footer>
     </div>
     <div id="app-view" hidden>
       <header class="topbar">
         <div class="topbar-left">
           <button id="menu-toggle" class="icon-button mobile-only" type="button" aria-label="打开导航" aria-controls="sidebar" aria-expanded="false"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 6h16M4 12h16M4 18h16"/></svg></button>
-          <a class="brand" href="/" aria-label="BodyPipeline 首页"><span class="brand-icon">B</span> BodyPipeline</a>
-          <span class="product-label">具身数据工作台</span>
+          <a class="brand brand-pair" href="/" aria-label="Arclient × Imply 首页">
+            <span class="brand-product"><span class="brand-icon"><img src="/assets/arclient-mark.svg" alt="" width="34" height="34" /></span><span class="brand-name">Arclient</span></span>
+            <span class="brand-times" aria-hidden="true">×</span>
+            <span class="brand-product"><span class="imply-brand-icon" aria-hidden="true"></span><span class="brand-name">Imply</span></span>
+          </a>
         </div>
-        <div class="header-right"><span id="mode-badge" class="badge"></span><button id="logout" class="text-button">退出登录</button></div>
+        <div class="header-right"><a class="server-link" href="/" data-workspace-server-link hidden target="_blank" rel="noopener noreferrer" aria-label="打开 Imply Server（新标签页）"><svg viewBox="0 0 24 24" aria-hidden="true"><rect x="4" y="3" width="16" height="7" rx="2"/><rect x="4" y="14" width="16" height="7" rx="2"/><path d="M8 6.5h.01M8 17.5h.01M12 6.5h5M12 17.5h5"/></svg><span>Server</span></a><span id="session-user" class="session-user" hidden></span><div class="theme-switch" role="group" aria-label="外观主题"><button type="button" data-theme-choice="light" aria-label="白天主题" title="白天主题" aria-pressed="true"><svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="4"/><path d="M12 2v2m0 16v2M2 12h2m16 0h2M5 5l1.5 1.5m11 11L19 19M5 19l1.5-1.5m11-11L19 5"/></svg><span>白天</span></button><button type="button" data-theme-choice="dark" aria-label="黑夜主题" title="黑夜主题" aria-pressed="false"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M20.5 14A8.5 8.5 0 0 1 10 3.5 8.5 8.5 0 1 0 20.5 14Z"/></svg><span>黑夜</span></button></div><span id="mode-badge" class="badge"></span><button id="logout" class="text-button" aria-label="退出登录">退出</button></div>
       </header>
       <button id="sidebar-overlay" class="sidebar-overlay" type="button" aria-label="关闭导航" tabindex="-1" hidden></button>
       <aside class="sidebar" id="sidebar" aria-label="工作台导航">
-        <div class="sidebar-heading"><span class="workspace-mark"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="m12 3 9 5-9 5-9-5 9-5ZM3 12l9 5 9-5M3 16l9 5 9-5"/></svg></span><div><strong>数据工作区</strong><span>BodyPipeline</span></div><button id="menu-close" class="icon-button mobile-only" type="button" aria-label="关闭导航">×</button></div>
+        <div class="sidebar-heading"><span class="workspace-mark"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="m12 3 9 5-9 5-9-5 9-5ZM3 12l9 5 9-5M3 16l9 5 9-5"/></svg></span><div><strong>数据工作区</strong><span>Imply</span></div><button id="menu-close" class="icon-button mobile-only" type="button" aria-label="关闭导航">×</button></div>
         <p class="nav-section-label">工作台</p>
         <nav aria-label="采集导航" id="client-nav">
           <button class="nav-item active" id="nav-main" data-client-tab="capture" type="button" aria-pressed="true"><svg viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="5" width="13" height="14" rx="2"/><path d="m16 10 5-3v10l-5-3"/></svg><span id="nav-label">采集工作台</span></button>
           <button class="nav-item" type="button" data-client-tab="replay" aria-pressed="false"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="m9 5 11 7-11 7V5Z"/><path d="M4 5v14"/></svg><span>数据回放</span></button>
+          <button class="nav-item" type="button" data-client-tab="inference" aria-pressed="false"><svg viewBox="0 0 24 24" aria-hidden="true"><rect x="6" y="6" width="12" height="12" rx="3"/><path d="M9 2v4m6-4v4M9 18v4m6-4v4M2 9h4m-4 6h4m12-6h4m-4 6h4M10 10l5 2-5 2v-4Z"/></svg><span>模型推理</span></button>
         </nav>
         <nav aria-label="服务器工作台" id="server-nav" hidden>
           <button class="nav-item" type="button" data-server-tab="uploads" aria-pressed="false"><svg viewBox="0 0 24 24" aria-hidden="true"><ellipse cx="12" cy="5" rx="8" ry="3"/><path d="M4 5v7c0 4 16 4 16 0V5M4 12v7c0 4 16 4 16 0v-7"/></svg><span>原始数据</span><span class="nav-count" id="nav-upload-count">0</span></button>
           <button class="nav-item" type="button" data-server-tab="convert" aria-pressed="true"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 7h15m-4-4 4 4-4 4M20 17H5m4-4-4 4 4 4"/></svg><span>数据转换</span><span class="nav-count" id="nav-job-count">0</span></button>
           <button class="nav-item" type="button" data-server-tab="results" aria-pressed="false"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3 4 6v6c0 5 8 9 8 9s8-4 8-9V6l-8-3Z"/><path d="m8 12 3 3 5-6"/></svg><span>预览与质检</span><span class="nav-count" id="nav-result-count">0</span></button>
         </nav>
-        <div class="sidebar-bottom"><strong><span class="dot"></span> 文件目录存储</strong><p>原始数据保留<br />转换与质检记录可追溯</p><span class="version">BodyPipeline / 0.1</span></div>
+        <div class="sidebar-bottom"><strong><span class="dot"></span> 文件目录存储</strong><p>原始数据保留<br />转换与质检记录可追溯</p><span class="version">Imply / 0.1</span></div>
       </aside>
       <div class="workspace" id="workspace">
         <div class="breadcrumb"><span id="workspace-label">机器人采集</span><span aria-hidden="true">/</span><strong id="current-page">采集工作台</strong></div>
@@ -67,15 +82,34 @@
               <p class="eyebrow" id="page-eyebrow">TELEOPERATION COLLECTION</p>
               <h1 id="page-title">采集工作台</h1>
               <p class="muted" id="page-description">
-                在机器人本地录制，确认保留后可靠上传。
+                录制数据直接保存在指定路径，录制结束后自动显示。
               </p>
             </div>
             <div class="online" id="health-label">检查服务状态…</div>
           </div>
           <div id="notice" role="status" hidden></div>
+          <section id="robot-controls" class="robot-controls" aria-label="公共机械臂控制" hidden>
+            <div class="robot-control-main"><div class="robot-control-title"><h2>机械臂控制</h2><span class="muted">全工作台共用</span><span id="robot-status" class="badge" role="status">读取状态…</span></div><div class="robot-control-actions"><button id="robot-sync" class="secondary" type="button" disabled hidden>启动同步</button><button id="robot-enable" class="secondary" type="button" disabled>机械臂使能</button><button id="robot-prepare" class="primary" type="button" disabled hidden>机械臂预备</button><button id="robot-reset" class="secondary" type="button" disabled>机械臂复位</button></div></div>
+            <div class="robot-control-footer"><div id="robot-mode-group" class="robot-mode-group" role="group" aria-label="机器人运行模式" hidden><span id="robot-mode-state" class="small muted" role="status">当前模式读取中…</span><button id="robot-mode-capture" class="secondary" type="button" aria-pressed="false" disabled>采集模式</button><button id="robot-mode-inference" class="secondary" type="button" aria-pressed="false" disabled>推理模式</button><button id="robot-mode-replay" class="secondary" type="button" aria-pressed="false" disabled>数据回放模式</button></div><p id="robot-message" class="robot-control-message" role="status">点击机械臂使能以启动或恢复设备。</p></div>
+          </section>
           <section id="client-view" hidden>
-            <div class="warning" id="mock-warning">
-              模拟模式：相机与关节数据由程序生成，不连接真实机器人。
+            <div class="capture-status-bar" id="capture-status-bar" data-state="IDLE">
+              <span id="robot-label" class="sr-only">—</span>
+              <div class="capture-status-main">
+                <span class="capture-state-dot" aria-hidden="true"></span>
+                <div class="capture-status-copy">
+                  <strong id="capture-state" role="status">采集空闲</strong>
+                  <span id="capture-context" class="capture-context">按 2 开始采集</span>
+                  <details id="capture-quality" class="capture-quality" hidden>
+                    <summary><span class="capture-quality-dot" aria-hidden="true"></span><strong id="capture-quality-state" role="status"></strong><span id="capture-quality-summary"></span><span class="capture-quality-toggle">详情</span></summary>
+                    <div id="capture-quality-streams" class="capture-quality-streams"></div>
+                    <p id="capture-quality-note" class="capture-quality-note"></p>
+                  </details>
+                </div>
+                <span id="mock-warning" class="capture-mode-note" title="模拟模式：相机与关节数据由程序生成，不连接真实机器人。">模拟 · 未连真机</span>
+                <strong id="capture-duration" aria-label="当前录制时长">00:00</strong>
+              </div>
+              <div id="capture-recent" class="capture-recent">1 丢弃数据 · 2 开始采集 · 3 保存数据</div>
             </div>
             <div class="capture-layout">
               <section class="panel camera-panel">
@@ -83,90 +117,388 @@
                   <h2>
                     实时视野 <span id="camera-count" class="count">3</span>
                   </h2>
-                  <div class="preview-controls"><label for="preview-quality" class="sr-only">预览画质</label><select id="preview-quality"><option value="low">省流预览 · 320px</option><option value="full">清晰预览 · 640px</option></select><button id="preview-toggle" class="secondary" type="button">暂停预览</button></div>
+                  <div class="preview-controls"><label for="preview-quality" class="sr-only">预览画质</label><select id="preview-quality"><option value="full">清晰预览 · 原始分辨率</option><option value="low">省流预览 · 320px</option></select><button id="preview-toggle" class="secondary" type="button">暂停预览</button></div>
                 </div>
-                <p id="preview-note" class="panel-note small muted">预览独立于原始录制；弱网时可暂停</p>
                 <div id="camera-grid" class="camera-grid"></div>
-                <div class="telemetry">
-                  <div>
-                    <span>机器人</span><strong id="robot-label">—</strong>
-                  </div>
-                  <div>
-                    <span>录制状态</span
-                    ><strong id="capture-state">就绪</strong>
-                  </div>
-                  <div>
-                    <span>当前时长</span
-                    ><strong id="capture-duration">00:00</strong>
-                  </div>
-                </div>
+                <p id="preview-note" class="panel-note small muted">预览独立于原始录制；弱网时可暂停</p>
               </section>
+              <div class="capture-setup-row">
               <section class="panel setup-panel">
                 <div class="panel-heading">
                   <h2>采集配置</h2>
                   <span class="step">01 — CAPTURE</span>
                 </div>
                 <form id="capture-form">
-                  <label for="dataset-name">数据集 / 任务名称 <span class="required">*</span></label>
-                  <input id="dataset-name" list="dataset-names" required maxlength="2000" autocomplete="off" placeholder="选择已有数据集，或输入新任务名称" />
+                  <label for="dataset-name">数据集名称 <span class="required">*</span></label>
+                  <input id="dataset-name" list="dataset-names" required maxlength="2000" autocomplete="off" placeholder="输入任务名称" />
                   <datalist id="dataset-names"></datalist>
-                  <p id="capture-dataset-summary" class="small muted">同名任务的采集会持续加入同一数据集；训练 instruction 在 Server 转换时填写。</p>
-                  <label for="local-root">本地存储 · 机器人文件系统</label
-                  ><select id="local-root"></select>
-                  <div class="path-hint" id="local-path"></div>
-                  <input
-                    id="local-prefix"
-                    placeholder="子目录，可留空，如 cloth-folding"
-                    pattern="[A-Za-z0-9_./-]*"
-                  /><label for="remote-target">远端存储目标</label
-                  ><select id="remote-target"></select
-                  ><input
-                    id="remote-prefix"
-                    placeholder="远端子目录，如 training/cloth"
-                    pattern="[A-Za-z0-9_./-]*"
-                  />
-                  <p id="target-note" class="small muted"></p>
+                  <p id="capture-dataset-summary" class="small muted">按“数据集-数采员”命名；下一条开始录制时，自动上传上一条未丢弃的数据。</p>
+                  <label for="collector-name">数采员名称 <span class="required">*</span></label>
+                  <input id="collector-name" required maxlength="200" autocomplete="name" placeholder="输入数采员姓名" />
+                  <button class="secondary quick-path-button" id="quick-create-path" type="button">快速创建数据路径</button>
+                  <label for="data-path">数据路径 <span class="required">*</span></label>
+                  <div class="path-input-row">
+                    <input id="data-path" required maxlength="4096" autocomplete="off" placeholder="先快速创建，或输入已有数据目录" />
+                    <button class="icon-button folder-button" id="choose-data-path" type="button" title="选择文件夹" aria-label="选择文件夹">📁</button>
+                  </div>
+                  <p id="data-path-note" class="path-hint">保存格式：数据集/数采员/YYYYMMDD/episode1.hdf5，日期目录下直接保存 HDF5。</p>
                   <div class="divider"></div>
-                  <button class="primary" id="start-button" type="submit">
-                    ● 采集下一个 episode
-                  </button>
-                  <p class="small muted">
-                    采集服务不会启动机械臂。停止录制 ≠ 机器人急停。
-                  </p>
+                  <button class="primary capture-ready-button" id="capture-ready" type="button">开始采集</button>
+                  <p class="small muted">使用顶部机械臂控制恢复设备、预备和复位。填写采集配置后，点击准备采集进入按键等待。</p>
+                  <p class="small muted">可使用顶部预备或首次按 data[1] 起臂；按 data[0] 开始、data[1] 回位保存，连续采集无需重复使能。复位会结束连续采集。</p>
                 </form>
-                <div id="session-actions"></div>
               </section>
+              <section class="panel capture-records-panel" aria-labelledby="capture-records-title">
+                <div class="panel-heading"><h2 id="capture-records-title">录制记录</h2><span class="step">实时同步</span></div>
+                <p id="capture-episode-summary" class="small muted capture-records-summary"></p>
+                <div id="capture-episode-list" class="capture-episode-list" aria-label="顶部采集记录" tabindex="0"></div>
+                <div class="episode-pagination"><span id="capture-episode-page-label" class="small muted"></span><div><button class="secondary" id="capture-episode-prev" type="button">上一页</button><button class="secondary" id="capture-episode-next" type="button">下一页</button></div></div>
+              </section>
+              </div>
+              <div id="data-path-picker" class="path-picker" hidden role="dialog" aria-modal="true" aria-labelledby="path-picker-title">
+                <div class="path-picker-card">
+                  <div class="panel-heading"><h2 id="path-picker-title">选择数据文件夹</h2><button class="icon-button" id="close-path-picker" type="button" aria-label="关闭">×</button></div>
+                  <div class="path-picker-body">
+                    <p id="path-picker-current" class="path-hint"></p>
+                    <div id="path-picker-list" class="path-picker-list"></div>
+                  </div>
+                </div>
+              </div>
             </div>
-            <section class="panel">
-              <div class="panel-heading"><h2>我的数据集</h2><span class="muted small">同一任务持续追加 episodes</span></div>
-              <div class="table-scroll"><table><thead><tr><th>数据集</th><th>已保留 / 已上传</th><th>存储目标</th><th>操作</th></tr></thead><tbody id="client-dataset-list"></tbody></table></div>
+            <section class="panel" id="capture-trajectory" aria-label="实时三维姿态与轨迹">
+              <div class="panel-heading trajectory-heading">
+                <div><h2>三维姿态与空间轨迹</h2> <span id="trajectory-model" class="count"></span></div>
+                <span id="trajectory-status" class="small muted" role="status">等待关节反馈</span>
+                <div id="trajectory-actions" class="trajectory-actions">
+                  <select id="trajectory-view" aria-label="三维视角"><option value="iso">立体视角</option><option value="top">俯视</option><option value="front">正视</option><option value="side">侧视</option></select>
+                  <button id="trajectory-fit" type="button" class="secondary">适配视野</button>
+                  <button id="trajectory-clear" type="button" class="secondary">清除轨迹</button>
+                  <button id="trajectory-fullscreen" type="button" class="secondary">全屏</button>
+                </div>
+              </div>
+              <div id="trajectory-body">
+                <div id="trajectory-world" class="trajectory-world"><div class="trajectory-legend"><span>X</span><span>Y</span><span>Z ↑</span><span>网格 0.1 m · 拖动旋转 / 滚轮缩放</span></div></div>
+                <div id="trajectory-readouts" class="trajectory-readouts"></div>
+                <div class="trajectory-footer"><span>实时预览轨迹 · 新 Episode 自动清空 · 断流处留空</span><span id="trajectory-count">0 段</span><span>仅累积页面可见期间，最多保留每臂 12,000 段</span></div>
+              </div>
+              <p id="trajectory-notes"></p>
             </section>
             <section class="panel">
-              <div class="panel-heading">
-                <h2>采集与上传队列</h2>
-                <span class="muted small"
-                  >断网后自动重试 · 本地文件不自动删除</span
-                >
-              </div>
-              <div class="table-scroll">
-                <table>
-                  <thead>
-                    <tr>
-                      <th>采集 / 任务</th>
-                      <th>采集状态</th>
-                      <th>远端存储</th>
-                      <th>上传进度</th>
-                      <th>操作</th>
-                    </tr>
-                  </thead>
-                  <tbody id="capture-list"></tbody>
-                </table>
-              </div>
+              <div class="panel-heading"><h2>单条录制状态</h2><span id="client-episode-summary" class="muted small">每次保存的采集都会单独列出</span></div>
+              <div id="client-episode-list" class="capture-episode-list" aria-label="单条采集记录"></div><div class="episode-pagination"><span id="episode-page-label" class="small muted"></span><div><button class="secondary" id="episode-prev" type="button">上一页</button><button class="secondary" id="episode-next" type="button">下一页</button></div></div>
+            </section>
+            <section class="panel">
+              <div class="panel-heading"><h2>我的数据集</h2><span class="muted small">同一任务持续追加 episodes</span></div>
+              <div class="table-scroll"><table><thead><tr><th>数据集</th><th>已保存 Episodes</th><th>数据路径</th></tr></thead><tbody id="client-dataset-list"></tbody></table></div>
+              <div class="episode-pagination"><span id="dataset-page-label" class="small muted"></span><div><button class="secondary" id="dataset-prev" type="button">上一页</button><button class="secondary" id="dataset-next" type="button">下一页</button></div></div>
             </section>
             <details class="panel diagnostic">
               <summary>机器人健康与适配器诊断</summary>
               <pre id="health-detail"></pre>
             </details>
+          </section>
+          <section id="client-inference-panel" hidden>
+            <div class="inference-workspace-nav">
+              <div class="inference-workspace-tabs" role="tablist" aria-label="推理工作区">
+                <button type="button" id="inf-tab-control" role="tab" data-inference-tab="control" aria-controls="inf-pane-control" aria-selected="true">推理控制</button>
+                <button type="button" id="inf-tab-dagger" role="tab" data-inference-tab="dagger" aria-controls="inf-pane-dagger" aria-selected="false" tabindex="-1">DAgger 数据</button>
+                <button type="button" id="inf-tab-rollout" role="tab" data-inference-tab="rollout" aria-controls="inf-pane-rollout" aria-selected="false" tabindex="-1">Rollout 记录</button>
+                <button type="button" id="inf-tab-trace" role="tab" data-inference-tab="trace" aria-controls="inf-pane-trace" aria-selected="false" tabindex="-1">推理闭环</button>
+              </div>
+              <div class="inference-workspace-status" aria-live="polite"><span id="inf-tabs-execution">读取执行状态…</span><span id="inf-tabs-rollout">读取录制状态…</span></div>
+            </div>
+            <div id="inf-pane-control" role="tabpanel" aria-labelledby="inf-tab-control" data-inference-panel="control">
+            <section class="panel lat-panel" id="inf-latency" aria-labelledby="lat-heading">
+                <header><h2 id="lat-heading">推理时延</h2><span id="lat-state">等待观测</span></header>
+                <div class="lat-strip"><div class="lat-total"><span>端到端耗时</span><div><b data-lat="total_ms">—</b><small>ms</small></div><small>观测开始 → 动作可用</small></div>
+                <div class="lat-stage"><span>Observation</span><strong>观测获取</strong><div><b data-lat="observation_ms">—</b><small>ms</small></div></div>
+<div class="lat-stage"><span>Preprocess</span><strong>观测预处理</strong><div><b data-lat="preprocess_ms">—</b><small>ms</small></div></div>
+<div class="lat-stage"><span>Inference</span><strong>模型推理</strong><div><b data-lat="inference_ms">—</b><small>ms</small></div></div>
+<div class="lat-stage"><span>Response</span><strong>动作返回</strong><div><b data-lat="response_ms">—</b><small>ms</small></div></div></div>
+                <details><summary>时延明细</summary><div class="lat-history"><strong id="lat-count">近期端到端耗时</strong><svg viewBox="0 0 180 30" preserveAspectRatio="none" aria-hidden="true"><polyline id="lat-line" fill="none" stroke="currentColor" stroke-width="2"/></svg><span>P95 <b id="lat-p95">—</b> ms</span></div>
+                <dl><div><dt>客户端预处理</dt><dd><b data-lat="client_preprocess_ms">—</b> ms</dd></div>
+<div><dt>模型输入准备</dt><dd><b data-lat="server_preprocess_ms">—</b> ms</dd></div>
+<div><dt>请求编码</dt><dd><b data-lat="encode_ms">—</b> ms</dd></div>
+<div><dt>HTTP 往返</dt><dd><b data-lat="http_ms">—</b> ms</dd></div>
+<div><dt>服务端锁等待</dt><dd><b data-lat="queue_ms">—</b> ms</dd></div>
+<div><dt>最旧输入年龄¹</dt><dd><b data-lat="age_ms">—</b> ms</dd></div>
+<div><dt>输入到达时间差¹</dt><dd><b data-lat="skew_ms">—</b> ms</dd></div>
+<div><dt>首个动作下发</dt><dd><b data-lat="first_action_ms">—</b> ms</dd></div>
+<div><dt>RTC 断供等待</dt><dd><b data-lat="rtc_wait_ms">—</b> ms</dd></div></dl><p>¹ 按执行器收到传感器数据的单调时钟计算。HTTP 往返包含服务端处理。</p><p id="lat-request"></p></details>
+              </section>
+            <section class="panel inference-vision">
+              <div class="panel-heading"><div class="inference-title"><h2>实时拼接视野</h2><span id="inf-camera-labels" class="small muted"></span></div><div class="inference-heading-actions"><span id="inf-camera-status" class="small muted" role="status">等待相机</span><button id="inf-preview-toggle" class="secondary" type="button">暂停预览</button></div></div>
+              <div class="inference-camera-strip" id="inf-cameras" aria-label="实时相机视野"></div>
+            </section>
+            <details class="inference-joints-collapse"><summary>关节角度 · 实时曲线 <span>展开查看全部关节反馈</span></summary>
+            <section class="panel inference-joints">
+              <div class="panel-heading"><div class="inference-title"><h2>关节角度 · 实时曲线</h2><span class="small muted">全部关节 · 最近 60 秒</span></div><div class="inference-heading-actions"><span id="inf-joint-status" class="small muted" role="status">等待关节反馈</span><button id="inf-chart-clear" class="secondary" type="button">清空曲线</button></div></div>
+              <div id="inf-joint-groups" class="inference-joint-groups"></div>
+              <p class="inference-chart-note small muted">横轴：时间（秒） · 纵轴：角度（rad） · 暂无反馈时显示空值</p>
+            </section>
+            </details>
+ <details aria-labelledby="inf-settings-title" class="panel inference-settings" id="inf-settings" open="">
+<summary class="inference-settings-heading">
+<div class="inference-settings-title">
+<span aria-hidden="true" class="inference-settings-icon"><svg viewBox="0 0 24 24"><path d="m12 3 8 4.5v9L12 21l-8-4.5v-9L12 3Z"></path><path d="m4 7.5 8 4.5 8-4.5M12 12v9m-4-16.5 8 4.5"></path></svg></span>
+<div><h2 id="inf-settings-title">模型与执行设置</h2><p id="inf-settings-summary">选择模型并填写任务指令</p></div>
+</div>
+<div class="inference-settings-connection"><span class="inference-provider-tag" id="inf-provider-label">Enactive</span><span class="badge" id="inf-connection">检查连接…</span></div>
+<span class="inference-settings-chevron" aria-hidden="true"><svg viewBox="0 0 20 20" fill="none"><path d="m5 7.5 5 5 5-5"/></svg></span>
+</summary>
+<div class="inference-backend-selector">
+<label for="inf-backend">推理引擎</label>
+<select aria-describedby="inf-backend-help" disabled="" id="inf-backend"><option value="enactive">Enactive</option></select>
+<p class="inference-field-help" id="inf-backend-help">共用 Enactive 权重、录制与 DAgger。切换后点击启动策略。</p>
+</div>
+<div class="inference-config-fields">
+<div class="inference-config-field">
+<label for="inf-checkpoint">权重路径 <span class="required">*</span></label>
+<div class="inference-path-control">
+<svg aria-hidden="true" viewBox="0 0 24 24"><path d="M3 7a2 2 0 0 1 2-2h5l2 2h7a2 2 0 0 1 2 2v10H3V7Z"></path></svg>
+<input aria-describedby="inf-checkpoint-help inf-loaded-model" autocapitalize="off" autocomplete="off" id="inf-checkpoint" maxlength="4096" placeholder="输入模型权重目录" spellcheck="false"/>
+</div>
+<div class="inference-loaded-model">
+<span class="inference-loaded-label"><span aria-hidden="true" class="inference-model-indicator" id="inf-model-indicator"></span>当前已加载</span>
+<code id="inf-loaded-model">正在读取模型信息…</code>
+</div>
+<p class="inference-field-help" id="inf-checkpoint-help">选择模型权重目录，更换权重前请先关闭策略。</p>
+</div>
+<div class="inference-config-field inference-prompt-field">
+<label for="inf-prompt">任务指令 <span class="inference-field-alias">Prompt</span> <span class="required">*</span></label>
+<textarea aria-describedby="inf-prompt-help inf-prompt-count" id="inf-prompt" maxlength="4000" placeholder="描述希望机器人完成的任务，例如：Unscrew the screw." rows="3"></textarea>
+<div class="inference-prompt-footer"><p class="inference-field-help" id="inf-prompt-help">模型将根据这条指令执行任务。</p><span id="inf-prompt-count">0 / 4000</span></div>
+</div>
+</div>
+<div class="inference-runtime-settings">
+<div class="inference-config-field inference-execution-field">
+<label for="inf-execution-horizon">执行步长 <span class="required">*</span></label>
+<div class="inference-execution-control">
+<input aria-describedby="inf-execution-help inf-execution-current" id="inf-execution-horizon" inputmode="numeric" max="1000" min="1" placeholder="请输入，例如 10" required="" step="1" type="number"/>
+<button class="secondary" disabled="" id="inf-execution-apply" type="button">应用步长</button>
+<span class="inference-field-help" id="inf-execution-current">当前生效：读取中…</span>
+</div>
+<p class="inference-field-help" id="inf-execution-help">每次模型预测后实际执行的动作步数。启动策略前必填；暂停推理后可修改并应用，无需重新加载权重。</p>
+</div>
+<div class="inference-config-field inference-rates-field"><div class="inference-rates-inputs"><div><label for="inf-model-hz">动作频率 <span class="inference-field-alias">model_hz</span></label><div class="inference-rate-control"><input id="inf-model-hz" type="number" min="1" max="200" step="any" value="30" aria-describedby="inf-rates-help inf-rates-current"/><span>Hz</span></div></div><div><label for="inf-publish-hz">发布频率 <span class="inference-field-alias">publish_hz</span></label><div class="inference-rate-control"><input id="inf-publish-hz" type="number" min="1" max="1000" step="any" value="200" aria-describedby="inf-rates-help inf-rates-current"/><span>Hz</span></div></div></div><div class="inference-rates-actions"><button class="secondary" id="inf-rates-apply" type="button" disabled>应用频率</button><button class="text-button" id="inf-rates-reset" type="button" disabled>恢复默认</button></div><p class="inference-field-help" id="inf-rates-current" role="status">当前生效：读取中…</p><p class="inference-field-help" id="inf-rates-help">publish_hz ≥ model_hz</p></div>
+<div class="inference-rtc-field">
+<div class="inference-rtc-heading"><div><label for="inf-rtc-enabled">Inference RTC</label><span class="badge" id="inf-rtc-state">读取中</span></div><label class="inference-switch"><input aria-describedby="inf-rtc-help" disabled="" id="inf-rtc-enabled" role="switch" type="checkbox"/><span aria-hidden="true"></span></label></div>
+<p class="inference-field-help" id="inf-rtc-help">推理下一段动作时继续执行当前动作，减少动作块之间的等待。关闭策略后可切换。</p>
+<p class="inference-field-help" id="inf-rtc-metrics"></p>
+</div>
+<div class="inference-rtc-field">
+<div class="inference-rtc-heading"><div><label for="inf-training-rtc-enabled">Training RTC</label><span class="badge" id="inf-training-rtc-state">读取中</span></div><label class="inference-switch"><input aria-describedby="inf-training-rtc-help" disabled="" id="inf-training-rtc-enabled" role="switch" type="checkbox"/><span aria-hidden="true"></span></label></div>
+<p class="inference-field-help" id="inf-training-rtc-help">使用当前选定的 training-time RTC 权重。与 Inference RTC 互斥，关闭策略后可切换。</p>
+<p class="inference-field-help" id="inf-training-rtc-metrics"></p>
+</div>
+</div>
+
+</details><div class="inference-config-feedback" id="inf-config-feedback">
+<svg aria-hidden="true" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"></circle><path d="M12 11v5m0-9h.01"></path></svg>
+<p class="inference-message" id="inf-message" role="status">正在读取推理服务状态。</p>
+</div>
+<div class="inference-action-grid">
+<section aria-labelledby="inf-policy-title" class="panel inference-action-card inference-policy-card">
+<div class="inference-card-top"><h2 id="inf-policy-title">推理</h2><span class="badge" id="inf-policy-state">待启动</span></div>
+<p class="small muted" id="inf-policy-help">使用当前权重与 prompt 执行模型推理。</p>
+<div aria-label="策略控制" class="inference-control-group" role="group"><span class="inference-group-label">策略控制</span><div class="inference-control-pair"><button class="secondary" id="inf-strategy" type="button">启动策略</button><button class="danger" disabled="" id="inf-strategy-stop" type="button">关闭策略</button></div></div>
+<div aria-label="推理控制" class="inference-control-group" role="group"><span class="inference-group-label">推理控制</span><div class="inference-control-pair"><button class="primary" id="inf-start" type="button">开始推理</button><button class="secondary" disabled="" id="inf-pause" type="button">暂停推理</button></div></div>
+<p id="inf-start-reason" class="small muted" role="status" hidden></p>
+<section aria-labelledby="rollout-control-title" class="rollout-control">
+<div class="rollout-control-heading"><div><h3 id="rollout-control-title">Rollout 录制</h3><p class="small muted">随开始推理同步录制</p></div><label class="inference-switch"><input aria-controls="rollout-setup" aria-label="启用 Rollout 录制" disabled="" id="rollout-enabled" role="switch" type="checkbox"/><span aria-hidden="true"></span></label></div>
+<div class="rollout-setup" hidden="" id="rollout-setup">
+<label for="rollout-task-name">任务名称</label>
+<div class="rollout-name-input"><input aria-describedby="rollout-output-help" autocomplete="off" id="rollout-task-name" maxlength="64" placeholder="例如：螺丝装配"/><button class="secondary" disabled="" id="rollout-generate" type="button">自动生成</button></div>
+<div class="rollout-output-label"><span>保存路径</span><button class="text-button" disabled="" id="rollout-copy" type="button">复制路径</button></div>
+<code aria-live="polite" class="rollout-output-path" id="rollout-output-path">输入任务名称后点击“自动生成”</code>
+<p class="small muted" id="rollout-output-help">按北京时间生成日期，同一目录内的录制依次保存。</p>
+</div>
+<p class="rollout-short" id="inf-rollout-short" role="status">Rollout 状态读取中…</p>
+<div class="rollout-control-actions"><select aria-label="结束本轮的任务结果" disabled="" hidden="" id="rollout-result"><option value="unknown">暂不标注</option><option value="success">成功</option><option value="failed">失败</option><option value="aborted">中止</option></select><button class="secondary" disabled="" hidden="" id="rollout-end" type="button">结束本轮并保存</button></div>
+<p class="small muted" id="rollout-control-message" role="status"></p>
+</section></section>
+
+<section class="panel inference-action-card inference-dagger-card"><div class="inference-card-top"><h2>DAgger <span class="inference-route-tag" id="inf-dagger-route">纯 DAgger</span></h2><span class="badge" id="inf-dagger-state">未启用</span></div><button aria-pressed="false" class="secondary" id="inf-dagger" type="button">启用 DAgger</button><div class="dagger-control-actions"><button class="primary" disabled="" hidden="" id="inf-dagger-takeover" type="button">拖动接管</button><button class="primary" disabled="" hidden="" id="inf-dagger-resume" type="button">保留并接回策略</button><button class="secondary" disabled="" hidden="" id="inf-dagger-save" type="button">保留并暂停</button><button class="danger" disabled="" hidden="" id="inf-dagger-discard" type="button">丢弃本段</button><button class="secondary" disabled="" hidden="" id="inf-dagger-finish" type="button">结束采集</button><button class="danger" disabled="" hidden="" id="inf-dagger-discard-session" type="button">丢弃本轮</button></div><p aria-live="polite" class="small muted" id="inf-dagger-feedback">启用 DAgger 后，点击“开始推理”启动策略。</p><details class="inference-compact-help"><summary>操作说明与保存位置</summary><p class="small muted" id="inf-dagger-help">启用后点击“开始推理”即开始整段录制（策略执行 + 人工接管 + 暂停）。需要纠偏时点击“拖动接管”，等待显示“人工纠偏中”后再拖动执行臂；结束采集后整段自动转换并上传为一条 Episode。</p><p class="small muted">“丢弃本段”仅处理当前人工纠偏；“丢弃本轮”结束整个 DAgger，本轮不转换、不上传，原始数据保留。</p><p class="small muted dagger-output" id="inf-dagger-output"></p></details></section>
+<section aria-labelledby="inf-rlt-title" class="panel inference-action-card inference-rlt-card" id="inf-rlt-card">
+<div class="inference-card-top"><h2 id="inf-rlt-title">在线强化学习 <span class="muted">RLT</span></h2><span class="badge busy" id="inf-training-phase">等待训练</span><div class="inference-rtc-heading inference-rlt-switch"><div><label for="inf-rlt-enabled">启用</label><span class="badge" hidden="" id="inf-rlt-state">读取中</span></div><label class="inference-switch"><input aria-describedby="inf-rlt-help" disabled="" id="inf-rlt-enabled" aria-label="启用在线强化学习" role="switch" type="checkbox"/><span aria-hidden="true"></span></label></div></div>
+
+<div class="inference-rlt-controls">
+
+<section class="rlt-operation-group rlt-warmup-group" aria-labelledby="rlt-warmup-heading">
+
+<h3 id="rlt-warmup-heading">预热准备</h3>
+
+<button aria-describedby="inf-warmup-help" class="primary" disabled="" id="inf-warmup" type="button">开启论文式预热</button>
+
+<p aria-live="polite" class="inference-field-help" id="inf-warmup-help">正在读取预热状态。</p>
+
+</section>
+
+<section class="rlt-operation-group rlt-phase-group" aria-labelledby="rlt-phase-heading">
+
+<h3 id="rlt-phase-heading">阶段控制</h3>
+
+<div class="inference-rlt-actions"><button class="primary" disabled="" id="inf-stage2" type="button">进入 Stage 2</button><button class="secondary" disabled="" id="inf-stage2-end" type="button">结束 Stage 2</button><button class="danger" disabled="" id="inf-episode-end" type="button">结束 Episode</button></div>
+
+<div id="inf-preview-controls" hidden="">
+
+  <div class="inference-rlt-actions">
+
+    <button class="secondary" id="inf-preview-start" type="button" disabled="">试跑 Actor</button>
+
+    <button class="primary" id="inf-preview-accept" type="button" disabled="">确认结束预热</button>
+
+    <button class="secondary" id="inf-preview-resume" type="button" disabled="">恢复预热</button>
+
+  </div>
+
+  <p class="inference-field-help" id="inf-preview-status" role="status"></p>
+
+</div>
+
+</section>
+
+<div aria-describedby="inf-feedback" aria-label="回合结果" class="rlt-operation-group rlt-results-group" id="inf-rlt-round-results" role="group"><h3>回合标注</h3>
+
+<div class="inference-result-actions">
+
+<button class="danger" disabled="" id="inf-failed" type="button">失败</button>
+
+<button class="secondary inference-success" disabled="" id="inf-success" type="button">成功</button>
+
+</div>
+
+<button class="secondary" disabled="" hidden="" id="inf-rlt-discard" title="弃用本回合，不计入训练；历史训练数据保留。" type="button">弃用本回合</button>
+
+<p aria-live="polite" class="inference-field-help" id="inf-feedback">开始 RLT 回合后可标注。</p>
+
+</div>
+
+</div>
+
+<div aria-live="polite" class="inference-warmup rlt-progress-panel" hidden id="inf-warmup-panel">
+<div class="rlt-progress-heading"><strong id="inf-warmup-state"></strong><span class="badge" id="inf-actor-eligibility" hidden></span></div>
+<div class="rlt-warmup-tracks" id="inf-warmup-tracks" hidden>
+<div class="rlt-progress-card"><span class="rlt-progress-label">Replay 样本</span><label id="inf-warmup-replay-count" for="inf-warmup-replay-progress"></label><progress id="inf-warmup-replay-progress" aria-label="Replay 样本准备进度" max="1"></progress><span class="rlt-progress-caption">条可训练记录</span></div>
+<div class="rlt-progress-card"><span class="rlt-progress-label">Actor 接管准备</span><label id="inf-warmup-critic-count" for="inf-warmup-critic-progress"></label><progress id="inf-warmup-critic-progress" aria-label="Actor 接管所需 Critic 更新进度" max="1"></progress><span class="rlt-progress-caption" id="inf-warmup-actor-count"></span></div>
+<div class="rlt-progress-card"><span class="rlt-progress-label">权重过渡</span><label id="inf-rlt-weight-count" for="inf-rlt-weight-progress"></label><progress id="inf-rlt-weight-progress" aria-label="权重过渡进度" max="1"></progress><span class="rlt-progress-caption">次 Critic 更新</span></div>
+<div class="rlt-progress-runtime"><p id="inf-actor-routing-status"></p><p id="inf-rlt-weights"></p></div>
+</div>
+<div class="rlt-progress-footer"><div class="rlt-progress-episodes"><span class="rlt-progress-label">回合统计</span><span id="inf-warmup-count" title="完整回合数，仅用于采集诊断"></span><span id="inf-warmup-success-count" title="成功回合数，仅用于采集诊断"></span></div><p class="inference-field-help" id="inf-warmup-losses"></p><p class="inference-field-help" id="inf-warmup-streak"></p></div>
+</div>
+
+<div class="rlt-source-status" id="inf-source-status" hidden><span id="inf-source-status-text" role="status"></span><button class="secondary" id="inf-source-open" type="button">选择来源</button><button class="secondary" id="inf-source-retry" type="button" hidden>重试停止</button></div>
+<dialog class="rlt-source-dialog" id="inf-source-dialog" aria-labelledby="inf-source-title" aria-describedby="inf-source-description">
+<div class="rlt-source-dialog-header"><span class="badge" id="inf-source-outcome"></span><span class="small muted">机械臂已停止</span></div>
+<h2 id="inf-source-title">本段属于哪种来源？</h2>
+<p class="small muted" id="inf-source-description">选择后保存标签，并校验本次 Stage 2 记录入池。</p>
+<div class="rlt-source-options">
+<button class="secondary" id="inf-source-vla" type="button"><strong>VLA</strong><span>VLA 自主执行</span></button>
+<button class="secondary" id="inf-source-actor" type="button"><strong>Actor</strong><span>Actor 自主执行</span></button>
+<button class="secondary" id="inf-source-human" type="button"><strong>人工干预</strong><span>使用实测关节角</span></button>
+</div>
+<p class="small muted" id="inf-source-context"></p><p class="error" id="inf-source-error" role="alert"></p>
+<div class="rlt-source-dialog-footer"><button class="text-button" id="inf-source-later" type="button">稍后标注</button><span class="small muted">未选择来源前不会入池</span></div>
+</dialog>
+<section aria-label="Loss 实时曲线" class="rlt-loss-panel">
+<div class="rlt-loss-heading"><h3>Loss 实时曲线</h3><label class="sr-only" for="rlt-loss-job">训练任务</label><select id="rlt-loss-job"><option value="">跟随当前训练</option></select><select id="rlt-loss-run" aria-label="训练运行" hidden><option value="">最新运行</option></select><span class="small muted" id="rlt-loss-updated" role="status">等待训练更新</span></div>
+<div class="loss-view-controls"><label><input type="checkbox" id="rlt-loss-smooth"/>显示平滑趋势</label><label id="rlt-loss-smooth-setting" hidden>平滑强度 <input id="rlt-loss-smooth-strength" type="range" min="1" max="9" value="6"/></label><span class="small muted">数值始终显示原始记录</span></div><div class="rlt-loss-charts"><article class="rlt-loss-chart" data-loss="critic">
+<div class="rlt-loss-title"><h3>Critic Loss</h3><span class="small muted" data-loss-count>— 次更新</span><button class="loss-expand text-button" data-loss-expand aria-label="放大 Critic Loss" type="button"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M8 3H3v5M16 3h5v5M3 16v5h5M21 16v5h-5"/></svg></button></div>
+<div class="rlt-loss-reading"><strong data-loss-value>—</strong><span class="small muted" data-loss-value-label>Loss</span><span class="small muted" data-loss-target></span></div>
+<p class="loss-caption small muted" data-loss-caption>价值估计误差</p>
+<div class="loss-zoom-tools"><button type="button" class="loss-zoom-select" data-loss-zoom-select aria-pressed="false" title="鼠标可直接拖框；触屏先点此按钮再拖框">框选放大</button><span data-loss-zoom-state class="small muted">全图</span><div class="loss-zoom-buttons"><button type="button" data-loss-zoom-in aria-label="放大图表中心区域" title="放大中心区域" disabled>＋</button><button type="button" data-loss-zoom-out aria-label="缩小一级" title="缩小一级" disabled>−</button><button type="button" data-loss-zoom-reset title="恢复全图，也可双击图表" disabled>全图</button></div></div><div class="rlt-loss-plot"><svg aria-label="Critic Loss，横轴为更新次数" role="img"></svg><div class="loss-nav loss-nav-x" data-loss-nav="x" aria-label="横轴范围条" hidden><div class="loss-nav-window" data-nav-window><button type="button" role="slider" aria-orientation="horizontal" data-nav-part="pan" aria-label="横轴平移" title="拖动平移；滚轮微调"></button><button type="button" role="slider" aria-orientation="horizontal" data-nav-part="low" aria-label="横轴起点" title="拖动调整范围"></button><button type="button" role="slider" aria-orientation="horizontal" data-nav-part="high" aria-label="横轴终点" title="拖动调整范围"></button></div></div><div class="loss-nav loss-nav-y" data-loss-nav="y" aria-label="纵轴范围条" hidden><div class="loss-nav-window" data-nav-window><button type="button" role="slider" aria-orientation="vertical" data-nav-part="pan" aria-label="纵轴平移" title="拖动平移；滚轮微调"></button><button type="button" role="slider" aria-orientation="vertical" data-nav-part="low" aria-label="纵轴下界" title="拖动调整范围"></button><button type="button" role="slider" aria-orientation="vertical" data-nav-part="high" aria-label="纵轴上界" title="拖动调整范围"></button></div></div><p class="small muted" data-loss-empty>等待训练更新</p></div>
+<div class="rlt-loss-readout small muted" data-loss-readout></div><input aria-label="查看 Critic Loss 历史更新点" class="rlt-loss-cursor sr-only" disabled max="0" min="0" type="range" value="0"/>
+</article><article class="rlt-loss-chart" data-loss="total">
+<div class="rlt-loss-title"><h3>Actor Total Loss</h3><span class="small muted" data-loss-count>— 次更新</span><button class="loss-expand text-button" data-loss-expand aria-label="放大 Actor Total Loss" type="button"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M8 3H3v5M16 3h5v5M3 16v5h5M21 16v5h-5"/></svg></button></div>
+<div class="rlt-loss-reading"><strong data-loss-value>—</strong><span class="small muted" data-loss-value-label>Loss</span><span class="small muted" data-loss-target></span></div>
+<p class="loss-caption small muted" data-loss-caption>完整优化目标</p>
+<div class="loss-zoom-tools"><button type="button" class="loss-zoom-select" data-loss-zoom-select aria-pressed="false" title="鼠标可直接拖框；触屏先点此按钮再拖框">框选放大</button><span data-loss-zoom-state class="small muted">全图</span><div class="loss-zoom-buttons"><button type="button" data-loss-zoom-in aria-label="放大图表中心区域" title="放大中心区域" disabled>＋</button><button type="button" data-loss-zoom-out aria-label="缩小一级" title="缩小一级" disabled>−</button><button type="button" data-loss-zoom-reset title="恢复全图，也可双击图表" disabled>全图</button></div></div><div class="rlt-loss-plot"><svg aria-label="Actor Total Loss，横轴为更新次数" role="img"></svg><div class="loss-nav loss-nav-x" data-loss-nav="x" aria-label="横轴范围条" hidden><div class="loss-nav-window" data-nav-window><button type="button" role="slider" aria-orientation="horizontal" data-nav-part="pan" aria-label="横轴平移" title="拖动平移；滚轮微调"></button><button type="button" role="slider" aria-orientation="horizontal" data-nav-part="low" aria-label="横轴起点" title="拖动调整范围"></button><button type="button" role="slider" aria-orientation="horizontal" data-nav-part="high" aria-label="横轴终点" title="拖动调整范围"></button></div></div><div class="loss-nav loss-nav-y" data-loss-nav="y" aria-label="纵轴范围条" hidden><div class="loss-nav-window" data-nav-window><button type="button" role="slider" aria-orientation="vertical" data-nav-part="pan" aria-label="纵轴平移" title="拖动平移；滚轮微调"></button><button type="button" role="slider" aria-orientation="vertical" data-nav-part="low" aria-label="纵轴下界" title="拖动调整范围"></button><button type="button" role="slider" aria-orientation="vertical" data-nav-part="high" aria-label="纵轴上界" title="拖动调整范围"></button></div></div><p class="small muted" data-loss-empty>等待训练更新</p></div>
+<div class="rlt-loss-readout small muted" data-loss-readout></div><input aria-label="查看 Actor Total Loss 历史更新点" class="rlt-loss-cursor sr-only" disabled max="0" min="0" type="range" value="0"/>
+</article><article class="rlt-loss-chart" data-loss="actor">
+<div class="rlt-loss-title"><h3>Actor BC Loss</h3><span class="small muted" data-loss-count>— 次更新</span><button class="loss-expand text-button" data-loss-expand aria-label="放大 Actor BC Loss" type="button"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M8 3H3v5M16 3h5v5M3 16v5h5M21 16v5h-5"/></svg></button></div>
+<div class="rlt-loss-reading"><strong data-loss-value>—</strong><span class="small muted" data-loss-value-label>Loss</span><span class="small muted" data-loss-target></span></div>
+<p class="loss-caption small muted" data-loss-caption>模仿参考动作的误差</p>
+<div class="loss-zoom-tools"><button type="button" class="loss-zoom-select" data-loss-zoom-select aria-pressed="false" title="鼠标可直接拖框；触屏先点此按钮再拖框">框选放大</button><span data-loss-zoom-state class="small muted">全图</span><div class="loss-zoom-buttons"><button type="button" data-loss-zoom-in aria-label="放大图表中心区域" title="放大中心区域" disabled>＋</button><button type="button" data-loss-zoom-out aria-label="缩小一级" title="缩小一级" disabled>−</button><button type="button" data-loss-zoom-reset title="恢复全图，也可双击图表" disabled>全图</button></div></div><div class="rlt-loss-plot"><svg aria-label="Actor BC Loss，横轴为更新次数" role="img"></svg><div class="loss-nav loss-nav-x" data-loss-nav="x" aria-label="横轴范围条" hidden><div class="loss-nav-window" data-nav-window><button type="button" role="slider" aria-orientation="horizontal" data-nav-part="pan" aria-label="横轴平移" title="拖动平移；滚轮微调"></button><button type="button" role="slider" aria-orientation="horizontal" data-nav-part="low" aria-label="横轴起点" title="拖动调整范围"></button><button type="button" role="slider" aria-orientation="horizontal" data-nav-part="high" aria-label="横轴终点" title="拖动调整范围"></button></div></div><div class="loss-nav loss-nav-y" data-loss-nav="y" aria-label="纵轴范围条" hidden><div class="loss-nav-window" data-nav-window><button type="button" role="slider" aria-orientation="vertical" data-nav-part="pan" aria-label="纵轴平移" title="拖动平移；滚轮微调"></button><button type="button" role="slider" aria-orientation="vertical" data-nav-part="low" aria-label="纵轴下界" title="拖动调整范围"></button><button type="button" role="slider" aria-orientation="vertical" data-nav-part="high" aria-label="纵轴上界" title="拖动调整范围"></button></div></div><p class="small muted" data-loss-empty>等待训练更新</p></div>
+<div class="rlt-loss-readout small muted" data-loss-readout></div><input aria-label="查看 Actor BC Loss 历史更新点" class="rlt-loss-cursor sr-only" disabled max="0" min="0" type="range" value="0"/>
+</article><article class="rlt-loss-chart" data-loss="q">
+<div class="rlt-loss-title"><h3>Actor Q 项</h3><span class="small muted" data-loss-count>— 次更新</span><button class="loss-expand text-button" data-loss-expand aria-label="放大 Actor Q 项" type="button"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M8 3H3v5M16 3h5v5M3 16v5h5M21 16v5h-5"/></svg></button></div>
+<div class="rlt-loss-reading"><strong data-loss-value>—</strong><span class="small muted" data-loss-value-label>Loss</span><span class="small muted" data-loss-target></span></div>
+<p class="loss-caption small muted" data-loss-caption>−wQ × Q · 对总损失的贡献</p>
+<div class="loss-zoom-tools"><button type="button" class="loss-zoom-select" data-loss-zoom-select aria-pressed="false" title="鼠标可直接拖框；触屏先点此按钮再拖框">框选放大</button><span data-loss-zoom-state class="small muted">全图</span><div class="loss-zoom-buttons"><button type="button" data-loss-zoom-in aria-label="放大图表中心区域" title="放大中心区域" disabled>＋</button><button type="button" data-loss-zoom-out aria-label="缩小一级" title="缩小一级" disabled>−</button><button type="button" data-loss-zoom-reset title="恢复全图，也可双击图表" disabled>全图</button></div></div><div class="rlt-loss-plot"><svg aria-label="Actor Q 项，横轴为更新次数" role="img"></svg><div class="loss-nav loss-nav-x" data-loss-nav="x" aria-label="横轴范围条" hidden><div class="loss-nav-window" data-nav-window><button type="button" role="slider" aria-orientation="horizontal" data-nav-part="pan" aria-label="横轴平移" title="拖动平移；滚轮微调"></button><button type="button" role="slider" aria-orientation="horizontal" data-nav-part="low" aria-label="横轴起点" title="拖动调整范围"></button><button type="button" role="slider" aria-orientation="horizontal" data-nav-part="high" aria-label="横轴终点" title="拖动调整范围"></button></div></div><div class="loss-nav loss-nav-y" data-loss-nav="y" aria-label="纵轴范围条" hidden><div class="loss-nav-window" data-nav-window><button type="button" role="slider" aria-orientation="vertical" data-nav-part="pan" aria-label="纵轴平移" title="拖动平移；滚轮微调"></button><button type="button" role="slider" aria-orientation="vertical" data-nav-part="low" aria-label="纵轴下界" title="拖动调整范围"></button><button type="button" role="slider" aria-orientation="vertical" data-nav-part="high" aria-label="纵轴上界" title="拖动调整范围"></button></div></div><p class="small muted" data-loss-empty>等待训练更新</p></div>
+<div class="rlt-loss-readout small muted" data-loss-readout></div><input aria-label="查看 Actor Q 项 历史更新点" class="rlt-loss-cursor sr-only" disabled max="0" min="0" type="range" value="0"/>
+</article></div><div class="rlt-loss-footer"><div class="rlt-loss-legend"><span><i></i>原始值</span><span id="rlt-loss-threshold-legend"><i class="target"></i>历史预热阈值</span><span><i class="phase"></i>阶段切换</span></div><span class="small muted" id="rlt-loss-streak"></span></div>
+<p class="small muted" hidden="" id="rlt-loss-note" role="status"></p></section><dialog id="rlt-loss-dialog" class="rlt-loss-dialog" aria-label="训练曲线详情"><div class="loss-dialog-header"><span>训练曲线详情</span><label class="loss-detail-smoothing"><input id="rlt-detail-smooth" type="checkbox"/>平滑趋势 <input id="rlt-detail-strength" aria-label="平滑强度" type="range" min="1" max="9" value="6" hidden/></label><button class="secondary" id="rlt-loss-close" type="button">关闭</button></div><div id="rlt-loss-detail"></div></dialog><details class="inference-rlt-details">
+<summary>训练设置与诊断</summary><span class="badge" id="inf-stage-state">未进入</span>
+<p class="inference-field-help" id="inf-rlt-help"></p><p class="inference-field-help">点击“开始推理”执行 VLA 回合；用“进入 Stage 2”和“结束 Stage 2”标记插入区间。预热完成前仍由 VLA 执行。</p>
+<p aria-live="polite" class="inference-field-help" id="inf-rlt-metrics"></p>
+<p aria-live="polite" class="inference-field-help" id="inf-rlt-learning"></p>
+<div class="inference-training-source" hidden="" id="inf-rlt-source-field">
+<label for="inf-rlt-source">在线训练起点</label>
+<select aria-describedby="inf-rlt-source-help inf-rlt-origin" id="inf-rlt-source"><option value="initial">从初始 Actor 重新训练</option></select>
+<p class="inference-field-help" id="inf-rlt-source-help"></p>
+<p class="inference-field-help" id="inf-rlt-origin"></p>
+<details class="inference-field-help" hidden="" id="inf-rlt-source-details"><summary>完整保存路径</summary><code id="inf-rlt-source-path"></code></details>
+</div><div hidden="" id="inf-warmup-settings">
+<p class="inference-field-help" id="inf-warmup-settings-help"></p>
+<div class="inference-rtc-heading">
+<label for="inf-rlt-measured-critic">Critic 使用实测关节角</label>
+<label class="inference-switch"><input aria-describedby="inf-rlt-measured-critic-help" disabled="" id="inf-rlt-measured-critic" role="switch" type="checkbox"/><span aria-hidden="true"></span></label>
+</div>
+<p class="inference-field-help" id="inf-rlt-measured-critic-help"></p>
+</div>
+<div class="inference-data-location"><span class="inference-group-label">RLT 训练数据集</span><code id="inf-rlt-dataset">启动策略后分配</code><span class="inference-group-label">RLT DAgger 采集路径</span><code id="inf-rlt-dagger-path">随训练数据集独立保存</code></div>
+</details>
+</section></div>
+
+            </div>
+
+            <div id="inf-pane-dagger" role="tabpanel" aria-labelledby="inf-tab-dagger" data-inference-panel="dagger" hidden>
+            <section class="panel dagger-naming-panel"><label for="inf-dataset-name">DAgger 数据集名称 <span class="muted">可选</span></label><input id="inf-dataset-name" autocomplete="off" spellcheck="false" maxlength="2000" placeholder="留空则按权重自动命名" aria-describedby="inf-dataset-name-help" /><p id="inf-dataset-name-help" class="small muted">仅用于 DAgger，独立于 Rollout 的任务与保存目录。</p></section>
+            <section class="panel dagger-episodes-panel" aria-labelledby="inf-episodes-title">
+              <div class="panel-heading"><div><h2 id="inf-episodes-title">纯 DAgger 采集数据</h2><p class="small muted dagger-episode-note">DAgger 已改为整段录制：每次会话（策略 + 接管）归档为一条完整 Episode，记录在「Rollout 记录」中，按本页设置的数据集名称上传。下表仅保留历史按段纠偏数据。</p></div><span id="inf-episode-live" class="badge">正在读取</span></div>
+              <div class="dagger-episode-metrics" aria-live="polite"><div><span>纠偏 Episodes</span><strong id="inf-episode-total">0</strong></div><div><span>已保存</span><strong id="inf-episode-saved">0</strong></div><div><span>上传中 / 等待上传</span><strong id="inf-episode-pending">0</strong></div><div><span>已上传</span><strong id="inf-episode-uploaded">0</strong></div></div>
+              <div class="dagger-dataset-selector"><label for="inf-episode-dataset">数据集 / 保存路径</label><select id="inf-episode-dataset"><option value="">全部纯 DAgger 数据集</option></select><p id="inf-episode-dataset-path" class="small muted"></p></div>
+              <div class="dagger-episode-toolbar"><div class="dagger-episode-filters" role="group" aria-label="筛选纠偏 Episodes"><button type="button" class="is-selected" data-dagger-filter="all" aria-pressed="true">全部</button><button type="button" data-dagger-filter="recording" aria-pressed="false">录制中</button><button type="button" data-dagger-filter="pending" aria-pressed="false">待上传</button><button type="button" data-dagger-filter="uploaded" aria-pressed="false">已上传</button></div><span id="inf-episode-summary" class="small muted">仅显示历史按段纠偏记录；整段 DAgger 数据请查看「Rollout 记录」</span></div>
+              <p id="inf-episode-error" class="dagger-episode-error small" role="status" hidden></p>
+              <div class="table-scroll"><table class="dagger-episode-table"><thead><tr><th>Episode / 任务</th><th>时长 / 帧数</th><th>本地保存</th><th>自动上传</th><th>数据位置</th><th>操作</th></tr></thead><tbody id="inf-episode-list"><tr><td colspan="6" class="empty">尚无历史按段纠偏记录。DAgger 整段记录请查看「Rollout 记录」。</td></tr></tbody></table></div>
+            </section>
+            </div>
+            <div id="inf-pane-rollout" role="tabpanel" aria-labelledby="inf-tab-rollout" data-inference-panel="rollout" hidden>            <section class="panel rollout-panel" aria-labelledby="rollout-title">
+              <div class="panel-heading"><div><h2 id="rollout-title">Rollout · 完整任务录制</h2><p class="small muted">模型执行、人工接管和暂停全程保存为一条 Episode；结束后自动转换为采集格式 HDF5 并上传。DAgger 会话同样整段记录在这里。</p></div><span id="rollout-state" class="badge" role="status">正在读取</span></div>
+
+              <div class="rollout-metrics"><div><span>当前 Episode</span><strong id="rollout-id">等待开始</strong></div><div><span>录制时长</span><strong id="rollout-duration">00:00</strong></div><div><span>主相机原始帧</span><strong id="rollout-frames">0</strong></div><div><span>人工接管次数</span><strong id="rollout-takeovers">0</strong></div></div>
+              <div class="rollout-body"><div id="rollout-timeline" class="rollout-timeline" aria-label="Rollout 控制来源时间线"></div><p id="rollout-coverage" class="small muted">启用后，暂停和人工接管期间也持续录制。</p><p id="rollout-message" class="small muted" role="status">录制开关、任务名称和结束保存位于「推理控制」；暂停推理不会结束录制。</p><code id="rollout-path" class="rollout-path"></code></div>
+              <div class="panel-heading rollout-list-heading"><h2>Rollout 记录</h2><span id="rollout-total" class="small muted">0 条 Rollout</span></div>
+              <div class="table-scroll"><table class="dagger-episode-table rollout-table"><thead><tr><th>Episode / 任务</th><th>时长 / 原始帧</th><th>人工接管</th><th>HDF5 转换</th><th>自动上传</th><th>任务结果</th><th>操作</th></tr></thead><tbody id="rollout-list"><tr><td colspan="7" class="empty">正在读取 Rollout 记录。</td></tr></tbody></table></div>
+              <pre id="rollout-detail" class="rollout-detail" hidden></pre>
+            </section>
+
+            </div>
+            <div id="inf-pane-trace" role="tabpanel" aria-labelledby="inf-tab-trace" data-inference-panel="trace" hidden>            <section class="panel trace-panel" id="trace-panel" aria-label="推理闭环记录">
+              <div class="panel-heading"><div class="trace-title"><h2>推理闭环 · 目标与实测</h2><span id="trace-connection" class="badge">等待连接</span></div><span id="trace-recording" class="small muted">记录器待命</span></div>
+              <div class="trace-toolbar"><select id="trace-run" aria-label="推理记录"><option value="">实时跟随 · 当前推理</option></select><button id="trace-follow" class="secondary" type="button">暂停画面</button><button id="trace-fit" class="secondary" type="button">适配三维视野</button><label><input id="trace-policy" type="checkbox" checked />显示模型输入</label><a id="trace-download" class="secondary" hidden>导出 JSONL</a></div>
+              <p id="trace-run-info" class="trace-info"></p>
+              <div class="trace-metrics">
+                <div><span>当前最大绝对误差</span><strong id="trace-max-error">—</strong></div>
+                <div><span>当前平均绝对误差</span><strong id="trace-mean-error">—</strong></div>
+                <div><span>执行窗口耗时</span><strong id="trace-execution">—</strong></div>
+                <div><span>反馈 age</span><strong id="trace-feedback">—</strong></div>
+                <div><span>本次模型请求耗时</span><strong id="trace-policy-time">—</strong></div>
+                <div><span>有效关节反馈</span><strong id="trace-valid">—</strong></div>
+              </div>
+              <div class="trace-legend"><span class="actual">实测姿态 / state</span><span class="command">发送目标 / 幽灵姿态</span><span class="policy">模型输入 state</span><span class="error">法兰位置偏差</span></div>
+              <div id="trace-world" class="trace-world"><div id="trace-empty" class="trace-empty">等待下一次开始推理，三路状态将自动记录。</div></div>
+              <p id="trace-scene-note" class="trace-note"></p>
+              <div class="trace-timebar"><button id="trace-play" class="secondary" type="button">播放记录</button><input id="trace-slider" type="range" min="0" max="0" value="0" aria-label="同步时间游标" disabled /><output id="trace-position">等待记录</output></div>
+              <div class="trace-heatmap"><h3>关节跟踪误差 · 点击查看对应时刻</h3><canvas id="trace-heatmap" aria-label="逐关节时间误差热力图"></canvas></div>
+              <div id="trace-plots" class="trace-plots"></div>
+              <details class="trace-details"><summary>当前时间点的完整 state 对比</summary><div class="table-scroll"><table><thead><tr><th>关节</th><th>单位</th><th>模型输入</th><th>发送目标</th><th>实际反馈</th><th>实测 − 目标</th></tr></thead><tbody id="trace-values"></tbody></table></div></details>
+              <p id="trace-source-note" class="trace-note"></p>
+            </section>
+
+            </div>
+
+
           </section>
             <div id="client-replay-panel" hidden>
               <section class="panel robot-scope">
@@ -179,6 +511,11 @@
                 <section class="panel">
                   <div class="panel-heading"><h2>选择回放数据</h2><button id="cr-refresh" class="secondary" type="button">刷新</button></div>
                   <div class="client-replay-body">
+                    <form id="cr-path-form" class="client-replay-path-form">
+                      <label for="cr-path-input">回放文件或目录路径</label>
+                      <div class="client-replay-path-controls"><input id="cr-path-input" type="text" placeholder="输入本机目录或 HDF5 文件的完整路径" autocomplete="off" spellcheck="false" aria-describedby="cr-path-help"><button id="cr-path-load" class="secondary" type="submit">加载路径</button></div>
+                      <p id="cr-path-help" class="small muted">输入目录列出文件，输入文件直接识别；选中后点击“开始回放”。</p>
+                    </form>
                     <div class="client-replay-tabs"><button id="cr-source-captures" class="secondary active" type="button">平台采集</button><button id="cr-source-files" class="secondary" type="button">机器人本地文件</button></div>
                     <div id="cr-capture-source">
                       <label for="cr-dataset">数据集</label><select id="cr-dataset"><option value="">正在加载数据集…</option></select>
@@ -194,15 +531,51 @@
                 <section class="panel">
                   <div class="panel-heading"><h2>回放控制</h2><span id="cr-state" class="badge">空闲</span></div>
                   <div class="client-replay-body">
+                    <p id="cr-speed" class="small muted" role="status">默认回放速度：100% · 正常</p>
+                    <p class="small muted">通过顶部公共控制栏切换到数据回放模式，并操作机械臂。</p>
                     <p id="cr-selected" class="client-replay-path">选择左侧 Episode</p>
                     <p id="cr-details" class="small muted">正在读取当前机器人的回放能力。</p>
                     <progress id="cr-progress" max="1" value="0"></progress><p id="cr-counter" class="small muted">0 / 0 帧</p>
-                    <div class="client-replay-actions"><button id="cr-start" class="primary" disabled type="button">开始回放</button><button id="cr-stop" class="secondary" disabled type="button">停止回放</button></div>
+                    <div class="client-replay-actions"><button id="cr-start" class="primary" disabled type="button">开始回放</button><button id="cr-slow-start" class="secondary" disabled type="button">慢速回放（20%）</button><button id="cr-stop" class="secondary" disabled type="button">停止回放</button></div>
                     <p id="cr-mode-note" class="small muted">由当前机器人的回放适配器执行。</p>
                     <details><summary>执行日志</summary><pre id="cr-log" class="client-replay-log"></pre></details>
                   </div>
                 </section>
               </div>
+            <section class="panel trace-panel" id="replay-trace-panel" aria-label="推理闭环记录">
+              <div class="panel-heading"><div class="trace-title"><h2>回放闭环 · 目标与实测</h2><span id="replay-trace-connection" class="badge">等待连接</span></div><span id="replay-trace-recording" class="small muted">记录器待命</span></div>
+              <div class="trace-toolbar"><select id="replay-trace-run" aria-label="回放执行记录"><option value="">实时跟随 · 当前回放</option></select><button id="replay-trace-follow" class="secondary" type="button">暂停画面</button><button id="replay-trace-fit" class="secondary" type="button">适配三维视野</button><label><input id="replay-trace-policy" type="checkbox" checked />显示文件参考</label><a id="replay-trace-download" class="secondary" hidden>导出 JSONL</a></div>
+              <div class="trace-reference-controls" aria-label="选择采集轨迹参考">
+                <div><label for="replay-trace-reference-select">采集轨迹参考</label><select id="replay-trace-reference-select"><option value="">选择已保存的采集 Episode…</option></select></div>
+                <button id="replay-trace-reference-use" class="secondary" type="button" disabled>使用当前选中的回放文件</button>
+                <label class="trace-reference-visible"><input id="replay-trace-reference-visible" type="checkbox" checked />显示完整采集轨迹</label>
+                <button id="replay-trace-reference-clear" class="secondary" type="button" disabled>移除参考</button>
+              </div>
+              <p id="replay-trace-reference-note" class="trace-note" role="status">选择采集数据，或在上方选择本地 HDF5；只加载预览，不启动机器人。</p>
+              <div id="replay-trace-reference-legend" class="trace-legend" hidden><span class="reference-left">采集轨迹 · 左臂</span><span class="reference-right">采集轨迹 · 右臂</span><small>圆点：起点 · 菱形：终点 · 实时目标与实测轨迹叠加显示</small></div>
+              <p id="replay-trace-run-info" class="trace-info"></p>
+              <div class="trace-metrics">
+                <div><span>当前最大绝对误差</span><strong id="replay-trace-max-error">—</strong></div>
+                <div><span>当前平均绝对误差</span><strong id="replay-trace-mean-error">—</strong></div>
+                <div><span>当前回放阶段</span><strong id="replay-trace-execution">—</strong></div>
+                <div><span>反馈 age</span><strong id="replay-trace-feedback">—</strong></div>
+                <div><span>观测丢失样本</span><strong id="replay-trace-policy-time">—</strong></div>
+                <div><span>有效关节反馈</span><strong id="replay-trace-valid">—</strong></div>
+              </div>
+              <div class="trace-legend"><span class="actual">实测姿态 / state</span><span class="command">发送目标 / 幽灵姿态</span><span class="policy">文件参考 state</span><span class="error">法兰位置偏差</span></div>
+              <div id="replay-trace-world" class="trace-world"><div id="replay-trace-empty" class="trace-empty">等待下一次回放，目标与实测状态将自动记录。</div></div>
+              <p id="replay-trace-scene-note" class="trace-note"></p>
+              <div class="trace-timebar"><button id="replay-trace-play" class="secondary" type="button">播放记录</button><input id="replay-trace-slider" type="range" min="0" max="0" value="0" aria-label="同步时间游标" disabled /><output id="replay-trace-position">等待记录</output></div>
+              <div class="trace-heatmap"><h3>关节跟踪误差 · 点击查看对应时刻</h3><canvas id="replay-trace-heatmap" aria-label="逐关节时间误差热力图"></canvas></div>
+              <div id="replay-trace-plots" class="trace-plots"></div>
+              <details class="trace-details"><summary>当前时间点的完整 state 对比</summary><div class="table-scroll"><table><thead><tr><th>关节</th><th>单位</th><th>文件参考</th><th>发送目标</th><th>实际反馈</th><th>实测 − 目标</th></tr></thead><tbody id="replay-trace-values"></tbody></table></div></details>
+              <p id="replay-trace-source-note" class="trace-note"></p>
+            </section>
+              <section class="panel inference-joints client-replay-joints">
+                <div class="panel-heading"><div class="inference-title"><h2>关节角度 · 实时曲线</h2><span class="small muted">全部关节 · 最近 60 秒</span></div><div class="inference-heading-actions"><span id="cr-joint-status" class="small muted" role="status">等待关节反馈</span><button id="cr-chart-clear" class="secondary" type="button">清空曲线</button></div></div>
+                <div id="cr-joint-groups" class="inference-joint-groups"></div>
+                <p class="inference-chart-note small muted">横轴：时间（秒） · 纵轴：角度（rad） · 暂无反馈时显示空值</p>
+              </section>
             </div>
           <section id="server-view" hidden>
             <div class="warning" id="demo-warning" hidden>
@@ -308,7 +681,7 @@
             </section>
           </section>
           <footer>
-            BodyPipeline
+            Imply
             <span>原始数据 · 转换 · 质检 · 预览</span>
           </footer>
         </main>

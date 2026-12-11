@@ -6,6 +6,7 @@ import math
 import re
 
 from .agilex import AgileXReplayProvider
+from .arx import ArxReplayProvider
 from .base import ReplayProvider
 from .simulated import SimulatedReplayProvider
 
@@ -55,3 +56,5 @@ def create_provider(config: dict, profile: dict, mode: str) -> ReplayProvider | 
 
 register_provider(AgileXReplayProvider)
 register_provider(SimulatedReplayProvider)
+
+register_provider(ArxReplayProvider)

@@ -193,13 +193,11 @@ def test_platform_capture_to_simulated_replay(settings_factory):
             dataset_name="折叠毛巾",
             instruction="",
             local_root="default",
-            remote_target="default",
         )
     )
     capture.start(row["id"])
     time.sleep(0.15)
     capture.stop(row["id"])
-    capture.keep(row["id"])
     record = replay.captures()[0]
     assert record["id"] == row["id"]
     assert record["dataset_name"] == "折叠毛巾"

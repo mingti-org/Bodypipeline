@@ -1,7 +1,5 @@
 import io
-import threading
 import time
-from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 import pytest
@@ -11,7 +9,6 @@ from test_client import request
 
 from pipeline.client.app import create_app
 from pipeline.client.service import CaptureService
-from pipeline.shared.core import DomainError
 
 
 def stopped_capture(service, key="latency-test-001"):
@@ -24,68 +21,31 @@ def stopped_capture(service, key="latency-test-001"):
     return service.stop(row["id"])
 
 
-def test_slow_sealing_does_not_lock_robot_control(settings_factory, monkeypatch):
-    import pipeline.client.service as module
+def test_stop_saves_locally_without_packaging_or_blocking_next_capture(
+    settings_factory, monkeypatch
+):
+    from dataclasses import replace
 
     service = CaptureService(settings_factory())
-    first = stopped_capture(service)
-    entered, release = threading.Event(), threading.Event()
-    original = module.file_hash
 
-    def slow_hash(path):
-        entered.set()
-        assert release.wait(5)
-        return original(path)
+    def forbidden_package(*args, **kwargs):
+        pytest.fail("Stopping a capture must not package data for transfer")
 
-    monkeypatch.setattr(module, "file_hash", slow_hash)
-    assert service.request_keep(first["id"])["state"] == "SEALING"
-    with ThreadPoolExecutor(max_workers=2) as pool:
-        sealing = pool.submit(service.seal_pending)
-        try:
-            assert entered.wait(2)
-            # This must finish while the first capture's hash is still blocked.
-            second = pool.submit(stopped_capture, service, "latency-test-002")
-            assert second.result(timeout=2)["state"] == "REVIEW"
-            assert service.request_keep(first["id"])["state"] == "SEALING"
-            with pytest.raises(DomainError):
-                service.stop(first["id"], discard=True)
-        finally:
-            release.set()
-            service.adapter.close()
-        assert sealing.result(timeout=3)
-    sealed = service.store.get("capture", first["id"])
-    assert sealed["state"] == "SEALED"
-    assert sealed["upload_state"] == "QUEUED"
-    assert sealed["seal_duration_ms"] >= 0
-    assert not service.seal_pending()
+    service.backend = replace(service.backend, package=forbidden_package)
+    try:
+        first = stopped_capture(service)
+        assert first["state"] == "SAVED"
+        assert Path(first["saved_path"]).exists()
+        second = stopped_capture(service, "latency-test-002")
+        assert second["state"] == "SAVED"
+        assert Path(first["saved_path"]).exists()
+        assert "upload_state" not in first
+        assert not (Path(first["raw_root"]).parent / "manifest.json").exists()
+    finally:
+        service.adapter.close()
 
 
-def test_sealing_recovers_and_corruption_never_uploads(settings_factory):
-    settings = settings_factory()
-    service = CaptureService(settings)
-    first = stopped_capture(service)
-    service.request_keep(first["id"])
-    restarted = CaptureService(settings)
-    restarted.recover()
-    assert restarted.store.get("capture", first["id"])["state"] == "SEALING"
-    assert restarted.seal_pending()
-    assert restarted.store.get("capture", first["id"])["state"] == "SEALED"
-    second = stopped_capture(restarted, "latency-test-002")
-    restarted.request_keep(second["id"])
-    for path in Path(second["raw_root"]).rglob("*.jpg"):
-        path.unlink()
-    assert restarted.seal_pending()
-    invalid = restarted.store.get("capture", second["id"])
-    assert invalid["state"] == "REVIEW"
-    assert invalid["upload_state"] == "NONE"
-    assert invalid["error"]
-    # A seal failure must latch the fault: no re-keep, only discard.
-    assert invalid["capture_failed"] is True
-    with pytest.raises(DomainError):
-        restarted.request_keep(second["id"])
-
-
-def test_http_start_keep_status_and_preview(settings_factory):
+def test_http_start_save_status_and_preview(settings_factory):
     settings = settings_factory()
     app = create_app(settings, background=False)
     with TestClient(app) as http:
@@ -113,24 +73,21 @@ def test_http_start_keep_status_and_preview(settings_factory):
         assert Image.open(io.BytesIO(low.content)).size == (320, 180)
         assert len(low.content) < len(full.content)
         assert http.get("/api/cameras/front/frame?preview=invalid").status_code == 422
-        http.post(f"/api/captures/{first['id']}/stop")
-        kept = http.post(f"/api/captures/{first['id']}/keep")
-        assert kept.status_code == 202
-        assert kept.json()["state"] == "SEALING"
-        assert kept.json()["upload_state"] == "NONE"
-        assert (
-            http.post(f"/api/captures/{first['id']}/keep").json()["state"] == "SEALING"
-        )
+        stopped = http.post(f"/api/captures/{first['id']}/stop").json()
+        assert stopped["state"] == "SAVED"
+        assert "upload_state" not in stopped
+        assert Path(stopped["saved_path"]).exists()
+        assert http.post(f"/api/captures/{first['id']}/keep").status_code == 404
+        assert http.post(f"/api/captures/{first['id']}/retry-upload").status_code == 409
+        assert http.get("/api/targets").status_code == 404
         second = http.post(
             "/api/captures/start", json=request("latency-test-002")
         ).json()
         assert second["state"] == "RECORDING"
-        http.post(f"/api/captures/{second['id']}/stop")
-        assert app.state.service.seal_pending()
-        assert (
-            http.post(f"/api/captures/{first['id']}/keep").json()["state"] == "SEALED"
-        )
+        assert http.post(f"/api/captures/{second['id']}/stop").json()["state"] == "SAVED"
         assert http.post("/api/captures/start", json=request()).status_code == 409
+        assert http.get(f"/api/captures/{first['id']}").json()["upload_state"] == "QUEUED"
+        assert http.post(f"/api/captures/{first['id']}/discard").status_code == 409
 
 
 def test_combined_start_does_not_repeat_unknown_hardware_call(
@@ -156,25 +113,25 @@ def test_combined_start_does_not_repeat_unknown_hardware_call(
         assert len(calls) == 1
 
 
-def test_background_worker_seals_only_retained_capture(settings_factory, monkeypatch):
-    from pipeline.client.upload import UploadAgent
+def test_background_client_waits_for_next_recording(settings_factory, monkeypatch):
+    import httpx
 
-    monkeypatch.setattr(UploadAgent, "process_once", lambda self: False)
+    def reject_network(*args, **kwargs):
+        pytest.fail("A local capture must not make an outbound HTTP request")
+
+    monkeypatch.setattr(httpx.HTTPTransport, "handle_request", reject_network)
     settings = settings_factory()
     app = create_app(settings)
     with TestClient(app) as http:
         http.post("/api/login", json={"token": settings.token})
         http.headers["Origin"] = "http://testserver"
         row = http.post("/api/captures/start", json=request()).json()
-        time.sleep(0.05)
-        http.post(f"/api/captures/{row['id']}/stop")
-        assert http.get(f"/api/captures/{row['id']}").json()["state"] == "REVIEW"
-        assert http.post(f"/api/captures/{row['id']}/keep").status_code == 202
-        deadline = time.monotonic() + 3
-        while time.monotonic() < deadline:
-            result = http.get(f"/api/captures/{row['id']}").json()
-            if result["state"] == "SEALED":
-                break
-            time.sleep(0.02)
-        assert result["state"] == "SEALED"
-        assert result["upload_state"] == "QUEUED"
+        time.sleep(0.1)
+        result = http.post(f"/api/captures/{row['id']}/stop").json()
+        assert result["state"] == "SAVED"
+        saved = Path(result["saved_path"])
+        before = {str(p): p.read_bytes() for p in saved.rglob("*") if p.is_file()}
+        time.sleep(0.3)
+        assert http.get(f"/api/captures/{row['id']}").json()["state"] == "SAVED"
+        assert before == {str(p): p.read_bytes() for p in saved.rglob("*") if p.is_file()}
+        assert hasattr(app.state, "uploader")

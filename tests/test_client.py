@@ -1,4 +1,3 @@
-import json
 import time
 
 import pytest
@@ -6,7 +5,7 @@ from fastapi.testclient import TestClient
 
 from pipeline.client.app import create_app
 from pipeline.client.service import CaptureService
-from pipeline.shared.core import DomainError, digest
+from pipeline.shared.core import DomainError
 
 
 def request(key="test-key-001", **changes):
@@ -15,8 +14,6 @@ def request(key="test-key-001", **changes):
         idempotency_key=key,
         local_root="default",
         local_prefix="",
-        remote_target="default",
-        remote_prefix="",
         **changes,
     )
 
@@ -30,32 +27,35 @@ def test_mock_capture_lifecycle(settings_factory):
     assert service.start(row["id"])["state"] == "RECORDING"
     time.sleep(0.2)
     stopped = service.stop(row["id"])
-    assert stopped["state"] == "REVIEW"
-    assert service.keep(row["id"])["state"] == "SEALED"
-    sealed = service.store.get("capture", row["id"])
-    assert sealed["upload_state"] == "QUEUED"
+    assert stopped["state"] == "SAVED"
+    assert "upload_state" not in stopped
     from pathlib import Path
 
-    manifest = json.loads(
-        (Path(sealed["raw_root"]).parent / "manifest.json").read_text()
-    )
-    assert digest(manifest) == sealed["manifest_hash"]
-    assert manifest["raw_format"] == "agilex_joint_camera_hdf5_v1"
-    assert [f["path"] for f in manifest["files"]] == ["episode.hdf5"]
-    with pytest.raises(DomainError):
-        service.stop(row["id"], discard=True)
+    raw = Path(stopped["raw_root"])
+    assert raw.is_dir() and list(raw.rglob("*.jpg"))
+    assert Path(stopped["saved_path"]).exists()
+    assert not (raw.parent / "manifest.json").exists()
+    assert not (raw.parent / "episode.hdf5").exists()
+    # Saved data remains saved across restarts without a confirmation request.
+    restarted = CaptureService(s)
+    restarted.recover()
+    assert restarted.store.get("capture", row["id"])["state"] == "SAVED"
+    dropped = restarted.stop(row["id"], discard=True)
+    assert dropped["state"] == "DISCARDED"
+    assert not raw.exists() and Path(dropped["trash_path"]).exists()
+    service.adapter.close()
+    restarted.adapter.close()
 
 
-def test_discard_never_queues(settings_factory):
+def test_discard_is_local(settings_factory):
     service = CaptureService(settings_factory())
     row = service.create(request())
     service.start(row["id"])
     time.sleep(0.1)
     dropped = service.stop(row["id"], discard=True)
     assert dropped["state"] == "DISCARDED"
-    assert dropped["upload_state"] == "NONE"
-    with pytest.raises(DomainError):
-        service.keep(row["id"])
+    assert "upload_state" not in dropped
+    service.adapter.close()
 
 
 def test_unknown_start_is_not_retried(settings_factory):
@@ -98,7 +98,10 @@ def test_path_and_idempotency_guards(settings_factory):
 def test_cookie_auth_csrf_and_device_separation(settings_factory):
     s = settings_factory()
     with TestClient(create_app(s, background=False)) as http:
-        assert http.get("/").status_code == 200
+        page = http.get("/")
+        assert page.status_code == 200
+        assert page.headers["cache-control"] == "no-store"
+        assert http.get("/assets/app.js").headers["cache-control"] == "no-store"
         assert http.get("/api/config").status_code == 401
         assert (
             http.get(
@@ -121,49 +124,42 @@ def test_cookie_auth_csrf_and_device_separation(settings_factory):
         )
 
 
-def test_health_fault_cannot_be_sealed_after_stop(settings_factory):
+def test_health_fault_preserves_local_data_after_stop(settings_factory):
     service = CaptureService(settings_factory())
     row = service.create(request())
     service.start(row["id"])
     time.sleep(0.1)
     stopped = service.stop(row["id"], fault="disk low-water mark")
-    assert stopped["state"] == "REVIEW"
+    assert stopped["state"] == "SAVED"
     assert stopped["capture_failed"]
     assert stopped["error"] == "disk low-water mark"
-    with pytest.raises(DomainError):
-        service.keep(row["id"])
     # A subsequent ordinary stop does not erase the latched failure.
     assert service.stop(row["id"])["capture_failed"]
 
 
-def test_recover_latches_legacy_seal_failure(settings_factory):
+@pytest.mark.parametrize("legacy_state", ["REVIEW", "SEALING", "SEALED"])
+def test_recover_preserves_transfer_metadata(settings_factory, legacy_state):
+    from pathlib import Path
+
     settings = settings_factory()
     service = CaptureService(settings)
-    legacy = service.create(request())
-    # Shape written by older builds: seal ran and failed, no fault flag set.
-    legacy.update(
-        state="REVIEW",
-        error="采集流为空",
-        seal_requested_at=time.time(),
-        seal_started_at=time.time(),
-        seal_duration_ms=12.0,
-    )
-    service.save(legacy)
-    recorder_error = service.create(request("test-key-002"))
-    recorder_error.update(state="REVIEW", error="recorder 报告错误")
-    service.save(recorder_error)
-
+    row = service.create(request())
+    raw = Path(row["raw_root"])
+    raw.mkdir(parents=True)
+    (raw / "existing.txt").write_text("preserve me")
+    row.update(state=legacy_state, stopped_at=time.time(),
+               upload_state="QUEUED", remote_target="default", remote_prefix="",
+               upload_error="offline", retry_at=0)
+    service.save(row)
     restarted = CaptureService(settings)
     restarted.recover()
-    failed = restarted.store.get("capture", legacy["id"])
-    assert failed["capture_failed"] is True
-    assert failed["seal_failed"] is True
-    assert not restarted.store.get("capture", recorder_error["id"]).get(
-        "capture_failed"
-    )
-    with pytest.raises(DomainError):
-        restarted.request_keep(legacy["id"])
-    # Re-running recovery is idempotent and keeps the original error text.
+    saved = restarted.store.get("capture", row["id"])
+    assert saved["state"] == "SAVED"
+    assert saved["upload_state"] == "QUEUED"
+    assert saved["remote_target"] == "default"
+    assert saved["retry_at"] == 0
+    assert (raw / "existing.txt").read_text() == "preserve me"
     restarted.recover()
-    again = restarted.store.get("capture", legacy["id"])
-    assert again["seal_failed"] is True and again["error"] == "采集流为空"
+    assert restarted.store.get("capture", row["id"])["state"] == "SAVED"
+    service.adapter.close()
+    restarted.adapter.close()

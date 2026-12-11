@@ -1,0 +1,22 @@
+.trajectory-heading { flex-wrap: wrap; gap: 12px; }
+.trajectory-heading h2 { display: inline; }
+.trajectory-actions { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.trajectory-actions select { width: auto; margin: 0; padding: 8px 12px; }
+.trajectory-world { position: relative; width: 100%; height: clamp(360px, 48vw, 600px); overflow: hidden; background: #f3f6fb; }
+.trajectory-world canvas { display: block; width: 100%; height: 100%; touch-action: none; }
+.trajectory-legend { position: absolute; left: 16px; top: 14px; z-index: 1; display: flex; gap: 12px; font-size: 11px; pointer-events: none; color: #627286; }
+.trajectory-legend span:nth-child(1) { color: #d04d4d; }
+.trajectory-legend span:nth-child(2) { color: #389257; }
+.trajectory-legend span:nth-child(3) { color: #397cdc; }
+.trajectory-readouts { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(240px, 100%), 1fr)); gap: 12px; padding: 16px 20px; border-top: 1px solid var(--line); }
+.trajectory-card { min-width: 0; display: grid; gap: 7px; }
+.trajectory-card strong { font-size: 13px; }
+.trajectory-card span { font-size: 11px; color: #778497; overflow-wrap: anywhere; }
+.trajectory-card output { font: 13px/1.6 ui-monospace, monospace; white-space: pre-wrap; color: #33465e; }
+.trajectory-arm-0 { color: #377cdb; } .trajectory-arm-1 { color: #c97130; }
+.trajectory-arm-2 { color: #23a58a; } .trajectory-arm-3 { color: #a175ce; }
+.trajectory-footer { display: flex; justify-content: space-between; flex-wrap: wrap; gap: 8px; padding: 0 20px 14px; font-size: 11px; color: #778497; }
+#trajectory-notes { margin: 0; padding: 12px 20px; border-top: 1px solid var(--line); line-height: 1.7; color: #778497; font-size: 11px; }
+#capture-trajectory:fullscreen { background: white; overflow: auto; margin: 0; }
+#capture-trajectory:fullscreen .trajectory-world { height: calc(100vh - 260px); min-height: 250px; }
+@media(max-width: 600px) { .trajectory-actions button, .trajectory-actions select { padding: 7px 9px; font-size: 11px; } .trajectory-world { height: 360px; } }

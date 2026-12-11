@@ -1,0 +1,65 @@
+{
+  "mode": "ros2",
+  "capture_backend": "arx_ros2",
+  "root": "/var/lib/bodypipeline/arx-client",
+  "local_roots": {
+    "robot-data": "/var/lib/bodypipeline/arx-captures",
+    "arx-data": "/mnt/data0/arx"
+  },
+  "robot_id": "arx-x5-001",
+  "project_id": "teleop",
+  "server_url": "http://127.0.0.1:8081",
+  "bridge_url": "http://127.0.0.1:8091",
+  "profiles": {
+    "arx_x5": {
+      "profile_path": "configs/arx-x5-direct-teaching.json",
+      "provider": "arx",
+      "raw_formats": [
+        "arx_direct_teaching_hdf5_v1"
+      ],
+      "label": "ARX 方舟 X5 双臂"
+    }
+  },
+  "default_profile": "arx_x5",
+  "capture": {
+    "recording_mode": "raw_first",
+    "repository": "/home/ey/ROS2_AC-one_Play",
+    "start_trigger": "arx_buttons",
+    "start_timeout": 5,
+    "stale_timeout": 2,
+    "data_root": "/mnt/data0/arx",
+    "hardware": {
+      "robot_root": "/home/gzq/ARXroboticsX/ARX_X5",
+      "project_root": "/home/gzq/ARXroboticsX/ROS2_AC-one_Play",
+      "camera_serials": {
+        "camera_h": "260522270326",
+        "camera_l": "260522273603",
+        "camera_r": "260522276545"
+      }
+    },
+    "auto_stop": true,
+    "return_pose_threshold": 0.1,
+    "return_pose_min_frames": 100,
+    "continuous": true
+  },
+  "min_free_bytes": 10737418240,
+  "replay": {
+    "enabled": true,
+    "provider": "arx_tool",
+    "backend": "capture_bridge",
+    "bridge_url": "http://127.0.0.1:8091",
+    "hardware_profile": "/home/ey/arx-data-studio/runtime/robot-profile-x5-2025.json",
+    "controller_nodes": [
+      "arm_master_l",
+      "arm_master_r"
+    ],
+    "command_topics": [
+      "/bodypipeline/replay/left/joint_control",
+      "/bodypipeline/replay/right/joint_control"
+    ],
+    "tool_root": "/home/ey/arx-data-studio",
+    "python": "/home/ey/ROS2_AC-one_Play/tools/.collect_venv/bin/python",
+    "speed": 1,
+    "alignment_duration": 5
+  }
+}

@@ -1,4 +1,4 @@
-"""Run ONLY inside the robot's ROS2 Python environment. Never starts robot drivers."""
+"""Run inside the robot's ROS2 environment and expose the local capture API."""
 
 from __future__ import annotations
 
@@ -9,6 +9,7 @@ import threading
 import time
 from contextlib import asynccontextmanager
 from pathlib import Path
+from typing import Literal
 
 from fastapi import FastAPI, Request
 from fastapi.responses import Response
@@ -21,10 +22,30 @@ class StartRequest(BaseModel):
     session_id: str = Field(pattern=r"^[a-zA-Z0-9-]{1,64}$")
     raw_root: str
     instruction: str = Field(min_length=1, max_length=2000)
+    continuous: bool = False
+
+
+class ControlModeRequest(BaseModel):
+    mode: Literal["capture", "inference"]
 
 
 class StopRequest(BaseModel):
     session_id: str
+    continue_capture: bool = False
+    discard_recording: bool = False
+
+
+class ExternalStartRequest(StartRequest):
+    owner: str = Field(min_length=1, max_length=128)
+    provenance: dict[str, str] = Field(default_factory=dict)
+
+
+class ExternalRecordingRequest(StopRequest):
+    owner: str = Field(min_length=1, max_length=128)
+
+
+class ExternalStopRequest(ExternalRecordingRequest):
+    discard: bool = False
 
 
 def create_bridge(settings):
@@ -167,6 +188,24 @@ def create_bridge(settings):
             )
         return result
 
+    device_config = settings.capture.get("agilex_device_startup")
+    if device_config:
+        from .agilex_devices import AgilexDeviceStartup
+
+        devices = AgilexDeviceStartup(device_config, profile, node, health)
+
+    control_config = settings.capture.get("cobot_control_modes")
+    if control_config:
+        from .cobot_control_modes import CobotControlModes
+
+        def control_feedback_ready():
+            return all(
+                topic in seen and time.monotonic() - seen[topic] < 2
+                for topic in control_config["feedback_topics"]
+            )
+
+        control_modes = CobotControlModes(control_config, control_feedback_ready)
+
     executor = MultiThreadedExecutor(num_threads=4)
     executor.add_node(node)
     thread = threading.Thread(target=executor.spin, daemon=True)
@@ -205,6 +244,34 @@ def create_bridge(settings):
         from fastapi.responses import JSONResponse
 
         return JSONResponse({"detail": exc.message}, status_code=exc.code)
+
+    if device_config:
+        @app.post("/enable")
+        def enable():
+            with mutex:
+                if state["phase"] != "IDLE" or worker_nodes():
+                    raise DomainError("请先结束当前录制，再启动或恢复设备。", 409)
+                return devices.run()
+
+    if control_config:
+        @app.get("/control-mode")
+        def get_control_mode():
+            return control_modes.status()
+
+        @app.post("/control-mode")
+        def set_control_mode(body: ControlModeRequest):
+            with mutex:
+                if state["phase"] != "IDLE" or worker_nodes():
+                    raise DomainError("当前录制尚未结束，暂不能切换控制模式。", 409)
+                return control_modes.switch(body.mode)
+
+    if control_config:
+        @app.post("/reset")
+        def reset():
+            with mutex:
+                if state["phase"] != "IDLE" or worker_nodes():
+                    raise DomainError("请先结束当前采集，再回零。", 409)
+                return control_modes.reset()
 
     @app.get("/health")
     def get_health():

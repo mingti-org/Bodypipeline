@@ -13,3 +13,7 @@
 - 验证扩展性时，应覆盖不同数据格式、关节维度和执行协议；测试适配器通过不等于对应真机已经完成适配或现场验证。
 
 回放适配契约与接入步骤见 [多机器人回放适配](docs/robots/replay-adaptation.md)；完整机器人接入范围见 [新机器人适配指南](docs/robots/new-robot-adaptation.md)。
+
+## Grus Client 修改前检查
+
+后续 agent 修改 Grus Client 前，必须先在服务器 `/home/wzq/Bodypipeline-next` 检查 `git status --short`、`git log -8 --oneline`、`git diff` 和 `git diff --cached`，然后读取 `CLIENT_HANDOFF.md`。服务器当前版本是合并依据，保留已有未提交改动，逐文件修改。

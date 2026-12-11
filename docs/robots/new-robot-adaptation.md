@@ -73,7 +73,8 @@ Client 预览 → 开始 / 停止采集 → 保留封存 → 上传
 
 | 字段 | 检查内容 |
 | --- | --- |
-| `mode` | 当前支持 `mock` / `ros2`；新后端需扩展代码 |
+| `mode` | 当前支持 `mock` / `ros2`；新传输模式需扩展代码 |
+| `capture_backend` | 显式选择注册的采集后端，如 `agilex_ros2` / `arx_ros2`；`disabled` 用于仅启用其他能力的 Client |
 | `root` | Client 状态与锁目录 |
 | `local_roots` | 页面可选择的存储根 ID 到绝对路径 |
 | `server_url` | Client 可达的 Server |
@@ -385,3 +386,5 @@ PR 至少包含：
 ## Client 数据回放适配
 
 需要运动回放时，另行实现 [ReplayProvider 契约](replay-adaptation.md)。它与 CaptureAdapter、Server 转换 Provider 分开注册、共用机器人 Profile；采集或格式转换支持某型号不代表它已能执行回放。通用 Client 页面、任务、鉴权、上传和 Server 不新增型号判断。
+
+ARX 双臂直接示教的具体实现、HTTP 封装和部署配置见 [ARX 接入说明](arx-x5-direct-teaching.md)。Client 封存现已通过 `client/adapters/registry.py` 选择机器人打包器，不在通用 `CaptureService` 中判断型号。

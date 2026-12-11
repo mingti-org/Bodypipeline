@@ -1,0 +1,5 @@
+#!/usr/bin/env bash
+set -euo pipefail
+export PATH="/home/agilex/phyai/.venv/bin:${PATH:-/usr/bin:/bin}"
+exec /home/agilex/phyai/.venv/bin/python \
+  /home/agilex/bodypipeline/releases/grus-inference-20261208/scripts/phyai_engine.py "$@"

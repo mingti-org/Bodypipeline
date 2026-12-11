@@ -97,11 +97,12 @@ def test_different_robot_and_format_use_same_client_api(
     before = file_hash(path)
     (data / "wrong.hdf5").write_text("not a supported format")
     settings = settings_factory(
+        capture_backend="disabled",
         replay={
             "enabled": True,
             "provider": "fixture_xyz",
             "roots": {"files": str(data)},
-        }
+        },
     )
     profile = json.loads(Path(settings.profile_path).read_text())
     profile.update(robot_type="fixture_xyz", joint_names=["x", "y", "z"])

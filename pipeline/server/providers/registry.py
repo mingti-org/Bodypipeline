@@ -6,9 +6,13 @@ from pipeline.shared.core import DomainError
 from pipeline.shared.runtime import RobotRuntime
 
 from .agilex import AgileXProvider
+from .arx import ArxProvider
 from .base import RobotProvider
 
-_PROVIDERS: dict[str, RobotProvider] = {"agilex": AgileXProvider()}
+_PROVIDERS: dict[str, RobotProvider] = {
+    "agilex": AgileXProvider(),
+    "arx": ArxProvider(),
+}
 
 
 def register_provider(provider: RobotProvider, *, replace: bool = False) -> None:

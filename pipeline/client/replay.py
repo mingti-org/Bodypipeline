@@ -27,6 +27,7 @@ def process_identity(pid):
 
 class ReplayService:
     def __init__(self, settings, capture):
+        self.trace = None
         self.capture = capture
         self.lock = capture.lock
         self.config = settings.replay
@@ -63,10 +64,13 @@ class ReplayService:
 
     def status(self):
         with self.lock:
+            modes = getattr(self.capture, "control_modes", None)
+            mode = modes.status() if modes and modes.enabled else None
             return {
                 **self.row,
                 "log": list(self.row["log"]),
                 "enabled": self.enabled,
+                "control_mode": mode,
                 "simulated": bool(self.capabilities and self.capabilities.simulated),
                 "provider": self.capabilities.public() if self.capabilities else None,
                 "robot_type": self.robot_type,
@@ -123,12 +127,50 @@ class ReplayService:
             }
         return {"path": str(file), **self.provider.probe(file)}
 
+    def reference(self, root, path):
+        from pipeline.shared.core import digest
+
+        file = self._path(root, path)
+        if not file.is_file():
+            raise DomainError("采集轨迹文件不存在", 404)
+        load = getattr(self.provider, "reference", None)
+        if not callable(load):
+            raise DomainError("当前机器人尚未提供采集轨迹预览", 400)
+        before = file.stat()
+        try:
+            value = load(file)
+        except (OSError, KeyError, ValueError, TypeError) as exc:
+            raise DomainError(f"无法读取采集轨迹：{exc}", 400) from exc
+        after = file.stat()
+        def identity(st):
+            return (st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns)
+        if identity(before) != identity(after):
+            raise DomainError("采集文件正在变化，请在保存完成后重新加载", 409)
+        return {**value, "source": {"root": root, "path": path, "name": file.name,
+                "id": digest({"root": root, "path": path, "stat": identity(after)})}}
+
     def captures(self):
         result = []
         for row in self.capture.store.all("capture"):
-            if row["state"] != "SEALED" or not row.get("package_path"):
+            if row["state"] != "SAVED" or row.get("capture_failed"):
                 continue
-            file = Path(row["package_path"])
+            file = Path(row.get("saved_path") or row["raw_root"])
+            if file.is_dir() and self.enabled and self.provider:
+                # Directory-based recorders need a local HDF5 only for replay.
+                # This never queues a transfer or changes the capture state.
+                from .adapters.registry import backend_for_record
+
+                package = file.parent / "replay.hdf5"
+                if not package.exists():
+                    try:
+                        backend_for_record(row).package(
+                            file, package, row["profile"], metadata={"session_id": row["id"]}
+                        )
+                    except (OSError, DomainError):
+                        continue
+                file = package
+            if not file.is_file():
+                continue
             root = f"capture:{row['local_root']}"
             if root not in self.roots or not file.is_relative_to(self.roots[root]):
                 continue
@@ -146,15 +188,25 @@ class ReplayService:
             )
         return result
 
-    def start(self, root, path, request_id):
+    def start(self, root, path, request_id, speed_scale=1.0):
         from .service import BUSY
 
         with self.lock:
+            if getattr(self.capture, "inference_owner", None) and self.capture.inference_owner():
+                raise DomainError("请先结束当前模型策略或 RLT 会话。", 409)
             if not self.enabled or not self.provider:
                 raise DomainError("尚未配置回放工具", 503)
+            allowed = getattr(self.capabilities, "speed_scales", (1.0,))
+            if type(speed_scale) not in (int, float) or speed_scale not in allowed:
+                raise DomainError("当前回放执行端不支持此速度", 400)
+            if speed_scale != 1.0 and not callable(getattr(self.provider, "command_at_speed", None)):
+                raise DomainError("回放执行端缺少速度控制接口", 400)
+            modes = getattr(self.capture, "control_modes", None)
+            if modes and modes.enabled:
+                modes.require("replay")
             if self.row.get("request_id") == request_id:
-                if (root, path) != (self.row["root"], self.row["path"]):
-                    raise DomainError("同一请求不能更换回放文件")
+                if (root, path, speed_scale) != (self.row["root"], self.row["path"], self.row.get("speed_scale", 1.0)):
+                    raise DomainError("同一请求不能更换回放文件或速度")
                 return self.status()
             if self.row["state"] in ACTIVE:
                 raise DomainError("已有回放正在运行")
@@ -167,6 +219,7 @@ class ReplayService:
             self.row = {
                 "state": "PREPARING",
                 "request_id": request_id,
+                "speed_scale": float(speed_scale),
                 "root": root,
                 "path": path,
                 "frames": info["frames"],
@@ -184,6 +237,8 @@ class ReplayService:
                 "source_metadata": info.get("metadata", {}),
             }
             self._save()
+            if self.trace:
+                self.trace.begin(self.row)
             self.stop_event.clear()
             self.worker = threading.Thread(
                 target=self._prepare_and_run, args=(file,), daemon=True
@@ -197,9 +252,13 @@ class ReplayService:
             with self.lock:
                 if self.stop_event.is_set():
                     self.row.update(state="STOPPED", ended_at=time.time())
+                    if self.trace:
+                        self.trace.finish("STOPPED")
                     self._save()
                     return
-                command = self.provider.command(prepared)
+                speed_scale = self.row.get("speed_scale", 1.0)
+                command = (self.provider.command(prepared) if speed_scale == 1.0
+                           else self.provider.command_at_speed(prepared, speed_scale))
                 self.row.update(prepared_path=str(prepared), state="RUNNING")
                 self._save()  # Record intent before launching; never replay on restart.
                 self.process = subprocess.Popen(
@@ -222,6 +281,8 @@ class ReplayService:
         except Exception as exc:
             with self.lock:
                 self.row.update(state="FAILED", error=str(exc), ended_at=time.time())
+                if self.trace:
+                    self.trace.finish("FAILED", str(exc))
                 self._save()
 
     @staticmethod
@@ -266,7 +327,8 @@ class ReplayService:
 
         threading.Thread(target=read, daemon=True).start()
         result, error = "FAILED", "回放进程在最后一帧前退出"
-        deadline = time.monotonic() + self.capabilities.progress_timeout
+        progress_timeout = self.capabilities.progress_timeout / self.row.get("speed_scale", 1.0)
+        deadline = time.monotonic() + progress_timeout
         try:
             while True:
                 if self.stop_event.is_set():
@@ -274,7 +336,7 @@ class ReplayService:
                     break
                 if time.monotonic() > deadline:
                     error = (
-                        f"{self.capabilities.progress_timeout:g} 秒内没有收到回放进度"
+                        f"{progress_timeout:g} 秒内没有收到回放进度"
                     )
                     break
                 try:
@@ -283,6 +345,17 @@ class ReplayService:
                     if process.poll() is not None and reader_done.is_set():
                         break
                     continue
+                decoder = getattr(self.provider, "trace", None)
+                if decoder and self.trace:
+                    try:
+                        sample = decoder(line)
+                    except (ValueError, TypeError, KeyError):
+                        self.trace.dropped += 1
+                        self.trace.error = "执行端返回无效可视化样本"
+                        continue
+                    if sample is not None:
+                        self.trace.record(sample)
+                        continue
                 with self.lock:
                     self.row["log"] = (self.row["log"] + [line])[-100:]
                     frame = self.provider.frame(line)
@@ -292,7 +365,7 @@ class ReplayService:
                             error = f"回放帧序号异常：{frame}"
                             break
                         self.row["frame"] = frame + 1
-                        deadline = time.monotonic() + self.capabilities.progress_timeout
+                        deadline = time.monotonic() + progress_timeout
                         if frame + 1 == self.row["frames"]:
                             result, error = "COMPLETED", ""
                             break
@@ -307,6 +380,8 @@ class ReplayService:
             reader_stop.set()
             self._terminate(process)
             with self.lock:
+                if self.trace:
+                    self.trace.finish(result, error)
                 self.row.update(
                     state=result,
                     error=error,

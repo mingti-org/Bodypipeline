@@ -92,6 +92,7 @@ let query = "";
 let pollTimer = null;
 let logText = "";
 let analyses = [];
+let loginMode = "token";
 
 function badge(severity) {
   const cls = severity === "FAIL" ? "error" : severity === "WARN" ? "warn" : "";
@@ -117,6 +118,7 @@ function clearNotice() {
   $("notice").hidden = true;
 }
 function showLogin() {
+  if (loginMode === "none") return;
   clearTimeout(pollTimer);
   $("login-view").hidden = false;
   $("report-view").hidden = true;
@@ -126,7 +128,7 @@ function showLogin() {
 function hideLogin() {
   $("login-view").hidden = true;
   $("report-view").hidden = false;
-  $("logout").hidden = false;
+  $("logout").hidden = loginMode === "none";
 }
 
 async function api(path, method = "GET", body) {
@@ -941,5 +943,14 @@ $("login-form").onsubmit = async (event) => {
   }
 };
 
-jobId = parseJobId();
-load();
+async function start() {
+  jobId = parseJobId();
+  try {
+    loginMode = (await api("/api/auth/options")).mode;
+  } catch {
+    // Keep the conservative token behavior and let load() surface the error.
+  }
+  await load();
+}
+
+void start();

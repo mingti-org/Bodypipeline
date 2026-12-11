@@ -1,3 +1,4 @@
+from capture_artifacts import package_capture
 import copy
 import hashlib
 import json
@@ -67,22 +68,21 @@ def test_client_dataset_append_and_legacy_read_without_rewrite(settings_factory)
         assert app.state.service.store.get("capture", first["id"]) == legacy
 
 
-def test_named_capture_seals_uploads_without_instruction(settings_factory):
+def test_named_local_capture_can_be_imported_without_instruction(settings_factory):
     s = settings_factory("client")
     service = CaptureService(s)
     row = service.create(
         {
             "dataset_name": "new task",
             "local_root": "default",
-            "remote_target": "default",
             "idempotency_key": "capture-one",
         }
     )
     service.start(row["id"])
     time.sleep(0.3)
     service.stop(row["id"])
-    row = service.keep(row["id"])
-    assert row["state"] == "SEALED"
+    row = package_capture(service, row["id"])
+    assert row["state"] == "SAVED"
     raw = Path(row["raw_root"])
     m = json.loads((raw.parent / "manifest.json").read_text())
     ingest = IngestService(settings_factory("server"))

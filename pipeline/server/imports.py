@@ -6,9 +6,9 @@ import json
 import threading
 from pathlib import Path
 
+from pipeline.shared.capture_formats import SINGLE_FILE_HDF5_FORMATS
 from pipeline.shared.collections import dataset_name
 from pipeline.shared.core import DomainError, confined, digest, now
-from pipeline.shared.hdf5 import AGILEX_HDF5_FORMAT
 
 from .providers import RuntimeCatalog
 from .storage import robot_type
@@ -221,7 +221,7 @@ class ImportService:
         if manifest_path.is_symlink():
             raise DomainError("manifest.json 不能是符号链接", 400)
         manifest = _json_object(manifest_path, "采集 manifest.json")
-        if manifest.get("raw_format") != AGILEX_HDF5_FORMAT:
+        if manifest.get("raw_format") not in SINGLE_FILE_HDF5_FORMATS:
             for child in ("data", "raw"):
                 if (path / child / "episode0").is_dir():
                     raw_path = path / child

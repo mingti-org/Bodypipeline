@@ -28,7 +28,9 @@ def main():
             parser.error("ROS bridge 必须只监听 loopback")
         if len(settings.bridge_token) < 24:
             parser.error("Bridge 必须设置 PIPELINE_BRIDGE_TOKEN")
-        from pipeline.client.bridge import create_bridge as create_app
+        from pipeline.client.adapters.registry import (
+            create_capture_bridge as create_app,
+        )
     port = (
         args.port
         or {"client": 8080, "server": 8081, "bridge": 8090, "viewer": 8082}[args.role]

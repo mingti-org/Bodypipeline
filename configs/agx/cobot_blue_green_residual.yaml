@@ -1,0 +1,139 @@
+run:
+  intent: train
+algorithm:
+  name: rlt_ac
+  td_mode: chunk
+  gamma: 0.99
+  tau: 0.005
+  lr: 0.0001
+  actor_lr: 0.0001
+  critic_lr: 0.0001
+  critic_lr_schedule:
+    type: constant
+  actor_mlp:
+  - 256
+  - 256
+  critic_mlp:
+  - 256
+  - 256
+  critic_input_projection:
+    z_dim: 128
+    action_dim: 128
+    proprio_dim: 32
+  mlp_activation: relu
+  actor_agg_q: min
+  q_weight: 0.05
+  bc_weight: 30.6
+  actor_weight_schedule:
+    enable: true
+    update_unit: critic_updates
+    warmup_updates: 3000
+    ramp_updates: 8000
+    warmup_bc_weight: 30.6
+    online_bc_weight: 12.25
+    warmup_q_weight: 0.05
+    online_q_weight: 0.5
+  reference_dropout_prob: 0.0
+  clip_grad: 10.0
+  action_std:
+  - 0.002
+  - 0.002
+  - 0.002
+  - 0.002
+  - 0.002
+  - 0.002
+  - 0.002
+  - 0.002
+  - 0.002
+  - 0.002
+  - 0.002
+  - 0.002
+  - 0.002
+  - 0.002
+  action_encoding:
+    version: chunk_anchor_v1
+    output_activation: identity
+    joint_delta_scale:
+    - 0.8
+    - 0.8
+    - 0.8
+    - 0.8
+    - 0.8
+    - 0.8
+    - 0.8
+    - 0.8
+    - 0.8
+    - 0.8
+    - 0.8
+    - 0.8
+    gripper_range:
+    - 0.0
+    - 0.1
+  actor_output_mode: residual
+model:
+  model_path: /home/agilex/shy/cobot-rlt-assets/cobot-rlt-bf16-zero2-5613
+  precision: bf16
+rollout:
+  mode: train
+  chunk_size: 25
+  num_inference_steps: 10
+env:
+  backend: agx_cobot
+  agx_cobot:
+    mode: gateway
+    gateway_url: http://127.0.0.1:18291
+    motion_enabled: true
+    instruction: Place the blue cube on the green cube.
+    max_episode_steps: 1500
+    dashboard_port: 18180
+    request_timeout: 15.0
+    action_continuity_max_delta: 0.5
+    robot_config: /home/agilex/rlt-canary-20261028/config-77a1a1f/robot.yaml
+    calibration: /home/agilex/rlt-p9-e016a9b-standby/config/calibration.json
+    accept_sync_notifications: true
+    online_handover: true
+    capture:
+      enabled: true
+      service: /data_tools_dataCapture/capture_service
+      episode_index: 0
+      output_dir: /home/agilex/grus-rlt-sync-20261208/agx-rlt-residual/outputs/rl/cobot_blue_green_residual/raw
+      ledger_dir: /home/agilex/grus-rlt-sync-20261208/agx-rlt-residual/outputs/rl/cobot_blue_green_residual/ledger
+      exclusive_window_ack: true
+      start_timeout_s: 10.0
+      stop_timeout_s: 10.0
+      drain_timeout_s: 5.0
+      min_free_bytes: 8589934592
+      hz: 30.0
+      chunk_size: 25
+      tail_tolerance_s: 1.0
+      post_roll_s: 1.5
+training:
+  output_dir: /home/agilex/grus-rlt-sync-20261208/agx-rlt-residual/outputs/rl/cobot_blue_green_residual
+  experiment_name: cobot_blue_green_residual
+  replay_mode: mixed
+  replay_episodes: 200
+  min_replay_episodes: 1
+  batch_size: 256
+  updates_per_episode: 160
+  critic_actor_ratio: 2
+  utd_ratio: 5
+  vla_warmup:
+    schema: replay_chunks_critic_updates_v1
+    min_replay_records: 1000
+    actor_enable_after_critic_updates: 3000
+    warmup_post_collect_updates: 3000
+  session:
+    ui_port: 18181
+    start_gateway: true
+    initialization_timeout_s: 180
+    ready_timeout_s: 3600
+    episode_timeout_s: 180
+    finalize_timeout_s: 900
+    total_timeout_s: 14400
+    stopped_ui_s: 300
+  max_episodes: -1
+  save_video: false
+  tracking_backend: swanlab
+  swanlab:
+    enabled: true
+    project: cobot-rlt

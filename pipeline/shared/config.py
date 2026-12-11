@@ -19,6 +19,7 @@ class Settings:
     import_roots: list[Path] = field(default_factory=list)
     token: str = ""
     login_password: str = ""
+    browser_auth: str = "token"
     device_token: str = ""
     bridge_token: str = ""
     server_url: str = "http://127.0.0.1:8081"
@@ -40,6 +41,7 @@ class Settings:
     processing_mode: str = "real"
     auto_process: bool = False
     poll_seconds: float = 2.0
+    upload_concurrency: int = 1
     cookie_secure: bool = False
     viewer_origin: str = "http://127.0.0.1:8082"
     viewer_ui_port: int = 3100
@@ -60,6 +62,8 @@ class Settings:
     devices: list[dict] = field(default_factory=list)
     accepted_capture_profile_hashes: list[str] = field(default_factory=list)
     replay: dict = field(default_factory=dict)
+    capture_backend: str | None = None
+    capture: dict = field(default_factory=dict)
 
     @classmethod
     def load(cls, role: str, path: str | None = None):
@@ -81,9 +85,20 @@ class Settings:
         ]:
             raw[key] = os.environ.get(env, raw.get(key, ""))
         settings = cls(**raw)
+        if settings.browser_auth not in {"token", "atlas", "none"}:
+            raise ValueError("browser_auth 必须为 token、atlas 或 none")
+        if settings.browser_auth in {"atlas", "none"}:
+            if role == "bridge":
+                # Bridge shares the Client config but has no browser login.
+                # Its endpoints still require the independent bridge token.
+                settings.browser_auth = "token"
+            elif role != "client":
+                if settings.browser_auth == "atlas":
+                    raise ValueError("Atlas 登录目前仅用于 Client")
+                raise ValueError("browser_auth=none 目前仅用于 Client")
         if len(settings.token) < 24:
             raise ValueError("PIPELINE_TOKEN 必须设置为至少 24 字符的随机密钥")
-        if (role == "client" or (role == "server" and not settings.devices)) and len(
+        if role == "server" and not settings.devices and len(
             settings.device_token
         ) < 24:
             raise ValueError(
@@ -107,6 +122,11 @@ class Settings:
             raise ValueError("Bridge 密钥必须与用户及设备密钥不同")
         if not 65536 <= settings.chunk_bytes <= 16 * 1024**2:
             raise ValueError("chunk_bytes 应在 64 KiB 到 16 MiB 之间")
+        if (
+            type(settings.upload_concurrency) is not int
+            or not 1 <= settings.upload_concurrency <= 16
+        ):
+            raise ValueError("upload_concurrency 必须是 1 到 16 之间的整数")
         if role == "server" and settings.devices:
             identities, credentials = set(), set()
             for device in settings.devices:
@@ -246,6 +266,7 @@ class Settings:
                 provider=provider,
                 raw_formats=tuple(raw_formats),
                 accepted_capture_profile_hashes=tuple(dict.fromkeys(accepted)),
+                label=spec.get("label"),
             )
             runtimes[runtime_id] = runtime
         if len(runtimes) == 1 and self.default_profile is None:

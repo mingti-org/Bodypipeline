@@ -21,6 +21,13 @@ class MockAdapter:
         self.thread = None
         self.count = 0
         self.error = None
+        self.control_mode = "capture"
+
+    def joints(self):
+        stamp = time.time()
+        return {"ready": True, "simulated": True, "timestamp": stamp, "sample_id": str(stamp),
+                "positions": [round(0.3 * math.sin(stamp / 2 + j), 6) for j in range(len(self.profile.get('joint_names') or []) or 14)],
+                "ages": {"left": 0, "right": 0}}
 
     def frame(self, camera_id):
         colors = {"left": (37, 73, 98), "front": (35, 84, 76), "right": (72, 57, 97)}
@@ -44,6 +51,28 @@ class MockAdapter:
 
     def health(self):
         return {"ready": True, "mode": "mock", "detail": "模拟模式，不连接机器人"}
+
+    def control_state(self):
+        return {"hot_switch_supported": True, "mode": self.control_mode, "supported_modes": ["capture", "inference"], "switching": False}
+
+    def set_control_mode(self, mode):
+        if mode not in {"capture", "inference"}:
+            raise DomainError("未知控制模式", 400)
+        if self.session:
+            raise DomainError("请先保存当前模拟采集", 409)
+        self.control_mode = mode
+        return self.control_state()
+
+    def remember_fold(self):
+        return {"remembered": True, "simulated": True}
+
+    def reset(self):
+        if self.session:
+            raise DomainError("请先结束当前模拟采集", 409)
+        return {"resetting": True, "simulated": True}
+
+    def enable(self):
+        return {"enabled": True, "mode": "mock", "detail": "模拟模式，不连接机器人"}
 
     def start(self, session_id, raw_root, instruction):
         if self.session:
@@ -94,7 +123,7 @@ class MockAdapter:
         except Exception as exc:
             self.error = str(exc)
 
-    def stop(self, session_id):
+    def stop(self, session_id, *, continue_capture=False, discard_recording=False):
         if self.session != session_id:
             raise DomainError("模拟采集 owner 不匹配，无法证明已停止")
         self.stop_event.set()

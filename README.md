@@ -8,11 +8,13 @@ BodyPipeline 在机器人端提供 Web 数采工作台，在服务器端统一�
 
 > **当前状态：v0.1 / MVP。** 运行时聚焦主从臂遥操作，首批适配 AgileX ALOHA。机器人 Client 已使用单文件 `episode.hdf5` 封存和上传，Server 直接从 HDF5 对齐并交给 letools 转换；Client、Server、ROS2 Bridge 和 Viewer 已完成端到端联调与部署验证。不同机器人、相机布局、关节维度和操作语义仍需要按其真实接口完成适配，不能只修改 `robot_type` 后直接复用转换链。
 
+ARX X5 双臂直接示教已提供独立的采集 Bridge、HDF5 格式与 Server Provider，复用现场 `ROS2_AC-one_Play` 观测模块和统一 Client。接入配置、离线验证与待完成的现场验收见 [ARX 接入说明](docs/robots/arx-x5-direct-teaching.md)。ARX 核实状态保留在元数据中，不增加页面审批步骤；真机验证尚未完成。
+
 ## 核心能力
 
 机器人 Client 已集成[AgileX 真机回放](docs/robots/agilex-replay.md)：可从已保留的 episode 直接进入，支持平台原始包、对齐 HDF5 与原工具 ALOHA HDF5，复用已有工具完成回放，提供进度、日志和停止。本地 Mock 演示支持模拟回放，不连接机器人。
 
-回放采用独立的 [ReplayProvider 多机器人适配层](docs/robots/replay-adaptation.md)，与采集 Adapter、Server 转换 Provider 分工；当前真实实现为 AgileX ALOHA，其他机器人需接入对应执行接口。
+回放采用独立的 [ReplayProvider 多机器人适配层](docs/robots/replay-adaptation.md)，与采集 Adapter、Server 转换 Provider 分工；当前提供 AgileX ALOHA 与 ARX X5 的真实执行适配；ARX 仍待现场驱动衔接与实机验证，见 [ARX 回放说明](docs/robots/arx-replay.md)。
 
 数据回放统一位于 Client 工作台侧栏（`/#replay`），与采集共用登录和页面布局，直接操作当前机器人。Server 仅负责接收、转换、质检与预览，不再提供回放转发接口。
 
@@ -264,7 +266,7 @@ close()
 | 同一型号切换 VR / 手柄 / 主从臂 | 核查操作输入、action 来源、控制权、事件和时间语义；必要时扩展 Profile 与转换链 |
 | 多型号共用 Server | 在 `profiles` 注册 Runtime，绑定设备 → Provider / Profile / `raw_formats`；新增 Provider、Profile 与回归测试 |
 
-当前正式适配仍只有 AgileX 三相机、双臂 7+7 维主从臂布局；但 Server 已具备多 Runtime/Provider 路由，后续机器人通过新增 Provider、Profile、配置绑定和测试接入，不需要继续向 `jobs.py` 堆机器人条件分支。完整文件矩阵和验收要求见[新机器人适配指南](docs/robots/new-robot-adaptation.md)。
+当前已有部署验证的是 AgileX 三相机、双臂 7+7 维主从臂布局；ARX 双臂直接示教已增加独立实现与离线测试，仍待现场验收。Server 已具备多 Runtime/Provider 路由，后续机器人通过新增 Provider、Profile、配置绑定和测试接入，不需要继续向 `jobs.py` 堆机器人条件分支。完整文件矩阵和验收要求见[新机器人适配指南](docs/robots/new-robot-adaptation.md)。
 
 仓库提供通用的机器人与操作方式适配 Skill：
 

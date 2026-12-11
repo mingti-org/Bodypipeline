@@ -1,4 +1,56 @@
 "use strict";
+// Presentation only: never change the Profile's camera/channel order used by recording.
+// Profiles may supply preview_order; existing semantic camera IDs have spatial defaults.
+window.cameraPreviewOrder = cameras => {
+  const positions = {left: 0, left_wrist: 0, head: 1, front: 1, right: 2, right_wrist: 2};
+  const rank = (camera, index) => Number.isFinite(camera.preview_order)
+    ? camera.preview_order : (positions[camera.id] ?? 100 + index);
+  return cameras.map((camera, index) => ({camera, index}))
+    .sort((a, b) => rank(a.camera, a.index) - rank(b.camera, b.index) || a.index - b.index)
+    .map(({camera}) => camera);
+};
+
+// Appearance is local to this browser; it never changes robot or capture settings.
+(() => {
+  const key = 'bodypipeline-appearance';
+  const system = window.matchMedia('(prefers-color-scheme: dark)');
+  const valid = value => value === 'light' || value === 'dark';
+  let saved;
+  try { saved = localStorage.getItem(key); } catch {}
+  let explicit = valid(saved);
+  function apply(theme) {
+    document.documentElement.dataset.theme = theme;
+    const style = getComputedStyle(document.documentElement);
+    window.ClientAppearance = Object.freeze({
+      chartLabel: style.getPropertyValue('--chart-label').trim(),
+      chartGrid: style.getPropertyValue('--chart-grid').trim(),
+      chartCursor: style.getPropertyValue('--text').trim(),
+      chartMissing: style.getPropertyValue('--surface-hover').trim(),
+    });
+    document.querySelectorAll('[data-theme-choice]').forEach(button => {
+      button.setAttribute('aria-pressed', String(button.dataset.themeChoice === theme));
+    });
+    window.dispatchEvent(new CustomEvent('appearance-changed', {detail: {theme}}));
+  }
+  apply(explicit ? saved : system.matches ? 'dark' : 'light');
+  document.addEventListener('click', event => {
+    const button = event.target.closest('[data-theme-choice]');
+    if (!button || !valid(button.dataset.themeChoice)) return;
+    explicit = true;
+    apply(button.dataset.themeChoice);
+    try { localStorage.setItem(key, button.dataset.themeChoice); } catch {}
+  });
+  system.addEventListener('change', event => {
+    if (!explicit) apply(event.matches ? 'dark' : 'light');
+  });
+  window.addEventListener('storage', event => {
+    if (event.key !== key) return;
+    explicit = valid(event.newValue);
+    apply(explicit ? event.newValue : system.matches ? 'dark' : 'light');
+  });
+})();
+// End workspace appearance.
+"use strict";
 const $ = (id) => document.getElementById(id);
 const esc = (v) =>
   String(v ?? "").replace(
@@ -8,7 +60,6 @@ const esc = (v) =>
         x
       ],
   );
-const sessionCaptures = new Set();
 let config = null,
   captures = [],
   timer = null,
@@ -39,15 +90,13 @@ const names = {
   RECORDING: "录制中",
   STOPPING: "正在停止",
   RECOVERY_REQUIRED: "待恢复",
-  REVIEW: "待确认保留",
-  SEALING: "HDF5 打包中",
-  SEALED: "已封存",
-  DISCARDED: "已丢弃",
+  SAVED: "已保存",
+  UPLOADING: "上传中",
+  ACKED: "已上传",
+  DISCARDED: "已删除",
+  TRASHED: "已删除",
   QUEUED: "等待处理",
-  UPLOADING: "正在上传",
   RETRY: "等待重试",
-  ACKED: "远端已确认",
-  NONE: "未上传",
   COMMITTING: "正在提交",
   COMMITTED: "已接收",
   RUNNING: "处理中",
@@ -83,7 +132,7 @@ const bytes = (n) =>
       ? (n / 1024 ** 2).toFixed(1) + " MB"
       : (n / 1024).toFixed(1) + " KB";
 const badge = (s) =>
-  `<span class="badge ${["FAILED", "FAIL", "RECOVERY_REQUIRED"].includes(s) ? "error" : ["RUNNING", "RECORDING", "UPLOADING", "STARTING", "STOPPING"].includes(s) ? "busy" : ["BLOCKED", "QUARANTINED", "RETRY", "REVIEW", "INTERRUPTED", "WARN", "CONVERTED"].includes(s) ? "warn" : ""}">${esc(names[s] || s)}</span>`;
+  `<span class="badge ${["FAILED", "FAIL", "RECOVERY_REQUIRED"].includes(s) ? "error" : ["RUNNING", "RECORDING", "STARTING", "STOPPING"].includes(s) ? "busy" : ["BLOCKED", "QUARANTINED", "RETRY", "INTERRUPTED", "WARN", "CONVERTED"].includes(s) ? "warn" : ""}">${esc(names[s] || s)}</span>`;
 function notice(message, error = false) {
   const box = $("notice");
   box.hidden = false;
@@ -102,10 +151,17 @@ function noticeWithLink(prefix, label, href) {
   link.textContent = label;
   box.append(link);
 }
-async function api(path, method = "GET", body) {  const controller = new AbortController();
+let uiWrites = 0;
+async function api(path, method = "GET", body) {
+  const writing = method !== "GET";
+  if (writing) uiWrites++;
+  const controller = new AbortController();
   // Writes get a longer budget, but never unbounded: a hung request must not
   // leave the page's busy flag stuck and swallow every later click.
-  const timeout = setTimeout(() => controller.abort(), method === "GET" ? 12000 : 30000);
+  const endpoint = path.split("?")[0];
+  const startup = endpoint === "/api/arm/enable" || endpoint === "/api/arm/prepare" || endpoint === "/api/arm/reset" || endpoint === "/api/inference/strategy" || endpoint === "/api/inference/start" || endpoint === "/api/inference/dagger" || endpoint === "/api/inference/stage1" || /^\/api\/inference\/rollouts\/[a-f0-9]+\/end$/.test(endpoint);
+  const budget = endpoint === "/api/capture-live" ? 800 : startup ? 240000 : (endpoint === "/api/arm/enable" || endpoint === "/api/inference/enable" || endpoint === "/api/inference/prepare" || endpoint === "/api/inference/strategy/stop" || endpoint === "/api/inference/rlt" || endpoint === "/api/control-mode") ? 180000 : method === "GET" ? 12000 : 30000;
+  const timeout = setTimeout(() => controller.abort(), budget);
   try {
   const r = await fetch(path, {
     signal: controller.signal,
@@ -113,7 +169,10 @@ async function api(path, method = "GET", body) {  const controller = new AbortCo
     headers: body ? { "Content-Type": "application/json" } : {},
     body: body ? JSON.stringify(body) : undefined,
   });
-  const data = await r.json();
+  const raw = await r.text();
+  let data;
+  try { data = raw ? JSON.parse(raw) : {}; }
+  catch { throw Error(`服务端返回无效响应（HTTP ${r.status}）`); }
   if (!r.ok) {
     if (r.status === 401) showLogin();
     throw Error(
@@ -123,9 +182,26 @@ async function api(path, method = "GET", body) {  const controller = new AbortCo
     );
   }
   return data;
-  } finally { clearTimeout(timeout); }
+  } catch (error) {
+    if (error?.name === "AbortError") {
+      if (endpoint === "/api/login") throw Error("H800 登录响应超时，请稍后重试或选择其他节点。");
+      if (startup) throw Error("等待服务启动超时；服务可能仍在加载，请查看状态或稍后重试。");
+      throw Error("请求等待超时或连接被取消；请检查相机观测和 Bridge 状态后重试。");
+    }
+    throw error;
+  } finally { clearTimeout(timeout); if (writing) uiWrites--; }
 }
 function showLogin() {
+  if (loginMode === "none") {
+    $("login-view").hidden = true;
+    return;
+  }
+  window.RobotControls?.deactivate();
+  window.ClientInference?.deactivate();
+  window.InferenceTabs?.deactivate();
+  window.ClientTrajectory?.reset();
+  window.InferenceTrace?.reset();
+  window.ReplayTrace?.reset();
   window.ClientReplay.deactivate();
   clearTimeout(timer);
   clearTimeout(frameTimer);
@@ -133,6 +209,7 @@ function showLogin() {
   clearInterval(clockTimer);
   frameController?.abort();
   $("login-view").hidden = false;
+  document.title = "登录 · Arclient · Imply";
   $("app-view").hidden = true;
   config = null;
   captures = [];
@@ -165,25 +242,75 @@ async function action(fn) {
       void refresh();
       if (!frameFetching) {
         clearTimeout(frameTimer);
-        frameTimer = setTimeout(refreshFrames, 1500);
+        frameTimer = setTimeout(refreshFrames, 100);
       }
     }
   }
 }
+let loginMode = null;
+async function loadAuthOptions() {
+  const button = $("login-submit");
+  try {
+    const options = await api("/api/auth/options");
+    loginMode = options.mode;
+    if (loginMode === "none") {
+      $("login-view").hidden = true;
+      return;
+    }
+    $("login-view").hidden = false;
+    const atlas = loginMode === "atlas";
+    $("login-username-field").hidden = !atlas;
+    $("username").required = atlas;
+    $("login-node-field").hidden = !atlas;
+    $("login-password-label").textContent = atlas ? "密码" : "服务访问密钥";
+    $("login-description").textContent = atlas ? "使用 H800 SSH 账号登录工作台" : "登录 Imply 工作台";
+    if (atlas) {
+      $("login-nodes").replaceChildren(...options.nodes.map((node, index) => {
+        const label = document.createElement("label"), radio = document.createElement("input"), name = document.createElement("span");
+        radio.type = "radio"; radio.name = "node"; radio.value = node; radio.checked = index === 0;
+        name.textContent = node.replace("h800-", ""); label.append(radio, name); return label;
+      }));
+      try {
+        const last = localStorage.getItem("arclient-login-node");
+        if (options.nodes.includes(last)) $("login-form").elements.node.value = last;
+      } catch {}
+    }
+    button.disabled = false; button.textContent = "登录";
+  } catch {
+    $("login-error").textContent = "无法连接登录服务，请点击重试。";
+    button.disabled = false; button.textContent = "重试连接";
+  }
+}
+$("login-submit").addEventListener("click", event => {
+  if (!loginMode) { event.preventDefault(); void loadAuthOptions(); }
+});
 $("login-form").addEventListener("submit", async (e) => {
   e.preventDefault();
+  if (!loginMode || loginMode === "none") return;
+  const button = $("login-submit"), password = $("password");
+  button.disabled = true; button.textContent = "正在验证…"; $("login-error").textContent = "";
   try {
-    await api("/api/login", "POST", { token: $("token").value });
-    $("token").value = "";
+    const node = $("login-form").elements.node?.value;
+    await api("/api/login", "POST", loginMode === "atlas"
+      ? { username: $("username").value.trim(), password: password.value, node }
+      : { token: password.value });
+    password.value = "";
+    if (loginMode === "atlas") { try { localStorage.setItem("arclient-login-node", node); } catch {} }
     await boot();
+    if (!config) throw Error("已验证账号，但工作台暂时无法连接，请重试。");
   } catch (err) {
     $("login-error").textContent = err.message;
-  }
+    password.focus(); password.select();
+  } finally { button.disabled = false; button.textContent = "登录"; }
 });
 $("logout").onclick = async () => {
-  await api("/api/logout", "POST");
-  showLogin();
+  try {
+    await api("/api/logout", "POST");
+    $("password").value = ""; $("login-error").textContent = "";
+    showLogin(); $("username").focus();
+  } catch (err) { notice(err.message, true); }
 };
+void loadAuthOptions();
 async function boot() {
   try {
     config = await api("/api/config");
@@ -192,7 +319,20 @@ async function boot() {
   }
   $("login-view").hidden = true;
   $("app-view").hidden = false;
+  await api("/api/auth/session").then(({user}) => {
+    $("session-user").hidden = !user;
+    $("session-user").textContent = user?.username || "";
+    $("session-user").title = user ? `${user.username} · ${user.node}` : "";
+  }).catch(() => {});
+  $("logout").hidden = loginMode === "none";
   const client = config.role === "client";
+  if (client && /^https?:\/\//.test(config.server_url || "")) {
+    for (const serverLink of document.querySelectorAll("[data-workspace-server-link]")) {
+      serverLink.href = config.server_url;
+      serverLink.hidden = false;
+    }
+  }
+
   $("client-nav").hidden = !client;
   $("server-nav").hidden = client;
   $("current-page").textContent = client ? "采集工作台" : "数据转换";
@@ -206,7 +346,7 @@ async function boot() {
     ? "TELEOPERATION COLLECTION"
     : "DATA OPERATIONS";
   $("page-description").textContent = client
-    ? "在机器人本地录制，确认保留后可靠上传。"
+    ? "录制后本地保存；下一条开始录制时，自动上传上一条未删除的数据。"
     : "从原始采集到可追溯、可审查的 LeRobot 数据版本。";
   $("mode-badge").textContent = client
     ? config.mode === "mock"
@@ -216,30 +356,46 @@ async function boot() {
       ? "DEMO · 演示处理"
       : "SERVER · 中心服务";
   if (client) {
+    window.RobotControls?.activate(api, async result => {
+      if (result.capture) acceptCaptures([result.capture]);
+      await refresh();
+    });
     $("mock-warning").hidden = config.mode !== "mock";
     $("robot-label").textContent = config.robot_id;
-    $("local-root").innerHTML = config.local_roots
-      .map((r) => `<option value="${esc(r.id)}">${esc(r.id)}</option>`)
-      .join("");
-    updateLocalPath();
-    $("remote-target").innerHTML = '<option value="default">default（远端待连接）</option>';
-    void loadTargets().catch(() => {
-      $("target-note").textContent = "远端目标暂未更新，请检查连接后刷新页面。";
-    });
+    $("data-path-note").textContent = `数据根目录：${config.data_root} · 保存格式：任务/数采员/YYYYMMDD/episodeN.raw`;
+    if (!$('collector-name').value && localStorage.getItem("bodypipeline-collector-name"))
+      $('collector-name').value = localStorage.getItem("bodypipeline-collector-name");
+    if (config.capture_destination) {
+      const selected = config.capture_destination;
+      setDataPath(selected.data_path, false);
+      $("dataset-name").value = selected.task_name || "";
+      $("collector-name").value = selected.collector_name || "";
+    }
+    const restoredCapture = window.ClientUIUpdate?.takeDraft('capture');
+    if (restoredCapture) for (const id of ['dataset-name','collector-name','data-path'])
+      if (typeof restoredCapture[id] === 'string') $(id).value = restoredCapture[id];
     $("camera-count").textContent = config.profile.cameras.length;
-    $("camera-grid").innerHTML = config.profile.cameras
+    $("camera-grid").style.setProperty("--camera-count", Math.max(1, config.profile.cameras.length));
+    $("camera-grid").innerHTML = window.cameraPreviewOrder(config.profile.cameras)
       .map(
         (c) =>
-          `<div class="camera-tile"><img id="cam-${esc(c.id)}" alt="${esc(c.label)} 实时预览"><div class="camera-error" id="err-${esc(c.id)}">等待相机图像…</div><div class="camera-caption">${esc(c.label)} <span>${esc(c.id.toUpperCase())}</span></div></div>`,
+          `<div class="camera-tile"><img id="cam-${esc(c.id)}" alt="${esc(c.label)} 实时预览"><div class="camera-error" id="err-${esc(c.id)}">等待相机图像…</div><div class="camera-caption">${esc(c.label)}</div></div>`,
       )
       .join("");
+    $("health-label").hidden = true;
     setClientTab(location.hash.slice(1) || "capture", false);
     clearTimeout(healthTimer);
     void refreshClientHealth();
+    if (config.mode_switching_enabled) api("/api/control-mode").then(showControlMode).catch(() => {});
     clearInterval(clockTimer);
     clockTimer = setInterval(updateCaptureClock, 250);
+    clearTimeout(liveCaptureTimer);
+    liveCapture = undefined;
+    void refreshLiveCapture();
   } else {
+    window.RobotControls?.deactivate();
     $("demo-warning").hidden = config.processing_mode !== "demo";
+    $("health-label").hidden = false;
     $("health-label").textContent = "● 中心服务已连接";
     $("conversion-format").innerHTML = (config.conversion_formats || [])
       .map((f) => `<option value="${esc(f.id)}">${esc(f.label)}</option>`).join("");
@@ -253,62 +409,162 @@ async function boot() {
   }
   void poll();
 }
-function updateLocalPath() {
-  const selected = config.local_roots.find(
-    (x) => x.id === $("local-root").value,
-  );
-  $("local-path").textContent = selected?.path || "";
+function inferPathFields(path) {
+  const known = captures.find((row) => row.data_path === path);
+  if (known) {
+    $("dataset-name").value = known.task_name || known.dataset_name;
+    $("collector-name").value = known.collector_name || "";
+    updateClientDatasetSummary();
+    return;
+  }
+  const root = String(config?.data_root || "").replace(/\/+$/, "");
+  if (!root || !path.startsWith(root + "/")) return;
+  const parts = path.slice(root.length + 1).split("/").filter(Boolean);
+  if (parts.length === 3 && /^\d{8}$/.test(parts[2])) {
+    $("dataset-name").value = parts[0];
+    $("collector-name").value = parts[1];
+    updateClientDatasetSummary();
+    return;
+  }
+  const name = parts.at(-1) || "";
+  const match = name.match(/^(.+)_([^_]+)_(\d{8})$/) || name.match(/^(.+)-([^-]+)$/);
+  if (match) {
+    $("dataset-name").value = match[1];
+    $("collector-name").value = match[2];
+  }
+  updateClientDatasetSummary();
 }
-$("local-root").onchange = updateLocalPath;
-async function loadTargets() {
-  const d = await api("/api/targets");
-  $("remote-target").innerHTML = d.targets.length
-    ? d.targets
-        .map(
-          (t) =>
-            `<option value="${esc(t.id)}">${esc(t.label)} / ${esc(t.id)}</option>`,
-        )
-        .join("")
-    : '<option value="default">default（远端待连接）</option>';
-  $("target-note").textContent = d.cached
-    ? "远端离线或不可达，使用缓存/待验证目标；不阻止本地录制。"
-    : "目标由远端授权，路径不代表当前电脑文件夹。";
+function setDataPath(path, infer = true) {
+  requestKey = null;
+  $("data-path").value = path || "";
+  if (infer) inferPathFields(path || "");
 }
+async function selectDataPath(path, infer = true) {
+  const prior = config.capture_destination || {
+    data_path: $("data-path").value,
+    task_name: $("dataset-name").value,
+    collector_name: $("collector-name").value,
+  };
+  setDataPath(path, infer);
+  try {
+    const result = await api("/api/capture-destination", "POST", capturePayload());
+    config.capture_destination = result.destination;
+    setDataPath(result.destination.data_path, false);
+    if (result.capture) acceptCaptures([result.capture]);
+    requestKey = null;
+    pathPickerClose();
+    notice((result.applied === "next" ? "当前片段保留原目录；下一段使用：" : "采集目录已切换：") + result.destination.data_path);
+  } catch (error) {
+    setDataPath(prior.data_path, false);
+    $("dataset-name").value = prior.task_name || "";
+    $("collector-name").value = prior.collector_name || "";
+    throw error;
+  }
+}
+function pathPickerClose() {
+  $("data-path-picker").hidden = true;
+}
+async function openPathPicker(path) {
+  const current = path || config?.data_root || "";
+  const data = await api("/api/data-paths?path=" + encodeURIComponent(current));
+  $("data-path-picker").hidden = false;
+  $("path-picker-current").textContent = data.path;
+  const list = $("path-picker-list");
+  list.replaceChildren();
+  const choose = document.createElement("button");
+  choose.type = "button"; choose.className = "secondary path-picker-choice";
+  choose.textContent = "选择当前文件夹";
+  choose.onclick = () => action(() => selectDataPath(data.path));
+  list.append(choose);
+  if (data.parent) {
+    const up = document.createElement("button");
+    up.type = "button"; up.className = "secondary path-picker-entry";
+    up.textContent = "↩ 上一级";
+    up.onclick = () => void openPathPicker(data.parent);
+    list.append(up);
+  }
+  for (const entry of data.entries) {
+    const row = document.createElement("div"); row.className = "path-picker-row";
+    const enter = document.createElement("button");
+    enter.type = "button"; enter.className = "secondary path-picker-entry";
+    enter.textContent = "📁 " + entry.name;
+    enter.onclick = () => void openPathPicker(entry.path);
+    const select = document.createElement("button");
+    select.type = "button"; select.className = "secondary"; select.textContent = "选择";
+    select.onclick = () => action(() => selectDataPath(entry.path));
+    row.append(enter, select); list.append(row);
+  }
+  if (!data.entries.length) {
+    const empty = document.createElement("p"); empty.className = "small muted";
+    empty.textContent = "此文件夹下暂无子文件夹，可以选择当前文件夹。"; list.append(empty);
+  }
+}
+$("close-path-picker").onclick = pathPickerClose;
+$("choose-data-path").onclick = () => action(() => openPathPicker($("data-path").value));
+$("quick-create-path").onclick = () => action(async () => {
+  const task = $("dataset-name").value.trim();
+  const collector = $("collector-name").value.trim();
+  if (!task || !collector) throw Error("请先填写任务名称和数采员名称");
+  const result = await api("/api/data-paths", "POST", {task_name: task, collector_name: collector});
+  await selectDataPath(result.path, false);
+  localStorage.setItem("bodypipeline-collector-name", collector);
+});
+$("data-path").addEventListener("change", () => action(() => selectDataPath($("data-path").value)));
+$("collector-name").addEventListener("input", () => {
+  localStorage.setItem("bodypipeline-collector-name", $("collector-name").value.trim());
+  updateClientDatasetSummary();
+});
+
 async function refreshFrames() {
   clearTimeout(frameTimer);
   if (!config || config.role !== "client" || frameFetching) return;
-  if (clientTab !== "capture" || previewPaused || busy || document.hidden) {
-    frameTimer = setTimeout(refreshFrames, 1500);
+  const visible = () => config?.role === "client" && clientTab === "capture" && !previewPaused && !busy && !document.hidden;
+  if (!visible()) {
+    frameTimer = setTimeout(refreshFrames, 250);
     return;
   }
   frameFetching = true;
   const controller = new AbortController();
   frameController = controller;
-  const timeout = setTimeout(() => controller.abort(), 8000);
   try {
+    // One request per camera at a time; a slow camera cannot stall the others.
     await Promise.all(config.profile.cameras.map(async (c) => {
       const im = $("cam-" + c.id), err = $("err-" + c.id);
-      try {
-        const mode = $("preview-quality").value;
-        const r = await fetch("/api/cameras/" + encodeURIComponent(c.id) + "/frame?preview=" + mode, {signal: controller.signal});
-        if (!r.ok) throw Error();
-        const blob = await r.blob();
-        if (controller.signal.aborted) return;
-        const url = URL.createObjectURL(blob);
-        if (im.dataset.url) URL.revokeObjectURL(im.dataset.url);
-        im.dataset.url = url;
-        im.src = url;
-        err.hidden = true;
-      } catch {
-        if (!controller.signal.aborted) { err.textContent = "预览暂未更新"; err.hidden = false; }
+      while (visible() && !controller.signal.aborted) {
+        const request = new AbortController();
+        const cancel = () => request.abort();
+        controller.signal.addEventListener("abort", cancel, {once: true});
+        const timeout = setTimeout(cancel, 1500);
+        let failed = false;
+        try {
+          const mode = $("preview-quality").value;
+          const r = await fetch("/api/cameras/" + encodeURIComponent(c.id) + "/frame?preview=" + mode, {signal: request.signal, cache: "no-store"});
+          if (!r.ok) throw Error();
+          const blob = await r.blob();
+          if (controller.signal.aborted || !visible()) break;
+          const url = URL.createObjectURL(blob);
+          if (im.dataset.url) URL.revokeObjectURL(im.dataset.url);
+          im.dataset.url = url;
+          im.src = url;
+          err.hidden = true;
+        } catch {
+          failed = true;
+          if (!controller.signal.aborted) { err.textContent = "预览暂未更新"; err.hidden = false; }
+        } finally {
+          clearTimeout(timeout);
+          controller.signal.removeEventListener("abort", cancel);
+        }
+        if (!controller.signal.aborted && visible()) {
+          await new Promise(resolve => setTimeout(resolve, failed ? 1000 : $("preview-quality").value === "low" ? 400 : 100));
+        }
       }
     }));
   } finally {
-    clearTimeout(timeout);
     frameFetching = false;
-    if (config?.role === "client") frameTimer = setTimeout(refreshFrames, 1500);
+    if (config?.role === "client") frameTimer = setTimeout(refreshFrames, 100);
   }
 }
+$("preview-quality").onchange = () => { frameController?.abort(); void refreshFrames(); };
 $("preview-toggle").onclick = () => {
   previewPaused = !previewPaused;
   $("preview-toggle").textContent = previewPaused ? "恢复预览" : "暂停预览";
@@ -322,6 +578,8 @@ async function refreshClientHealth() {
     const health = await api("/api/health");
     if (config?.role !== "client") return;
     clientHealth = health;
+    if (config.mode_switching_enabled && "control_mode" in health)
+      showControlMode({mode: health.mode_error ? null : health.control_mode, switching: health.mode_switching, error: health.mode_error});
     $("health-detail").textContent = JSON.stringify(health, null, 2);
   } catch {
     clientHealth = null;
@@ -333,42 +591,103 @@ async function refreshClientHealth() {
     }
   }
 }
+function capturePath(row) {
+  return row.published_raw_path || row.published_path || row.data_path || row.saved_path || "—";
+}
 function acceptCaptures(rows) {
   const merged = new Map(captures.map((c) => [c.id, c]));
   for (const row of rows) {
     const previous = merged.get(row.id);
-    if (!previous || (row.updated_at || 0) >= (previous.updated_at || 0)) merged.set(row.id, row);
+    if (!previous || (row.updated_at || 0) >= (previous.updated_at || 0)) {
+      merged.set(row.id, row);
+    }
+  }
+  if (liveCaptureReceivedAt && performance.now() - liveCaptureReceivedAt < 1000) {
+    for (const row of [lastCompletedCapture, liveCapture]) {
+      if (row) merged.set(row.id, {...merged.get(row.id), ...row});
+    }
   }
   captures = [...merged.values()].sort((a, b) => b.created_at - a.created_at);
+  window.ClientTrajectory?.setCapture(currentCapture());
   renderClientCaptures();
 }
+let liveCapture;
+let liveCaptureTimer;
+let liveCaptureReceivedAt = 0;
+let liveCaptureSignature;
+let liveCaptureServerTime = 0;
+let lastCompletedCapture;
+async function refreshLiveCapture() {
+  if (config?.role !== "client") return;
+  try {
+    const result = await api("/api/capture-live");
+    if (result.supported) {
+      liveCapture = result.capture;
+      const completed = [result.previous_capture, liveCapture].filter(row => row?.state === "SAVED" && row.started_at);
+      for (const row of completed) {
+        if (!lastCompletedCapture || row.stopped_at >= lastCompletedCapture.stopped_at) lastCompletedCapture = row;
+      }
+      liveCaptureReceivedAt = performance.now();
+      liveCaptureServerTime = result.server_time;
+      const signature = JSON.stringify([liveCapture?.id, liveCapture?.state, liveCapture?.save_requested_at, liveCapture?.conversion_state, result.previous_capture?.conversion_state]);
+      if (signature !== liveCaptureSignature) {
+        liveCaptureSignature = signature;
+        const merged = new Map(captures.map(row => [row.id, row]));
+        for (const row of [result.previous_capture, liveCapture]) {
+          if (row) merged.set(row.id, {...merged.get(row.id), ...row});
+        }
+        captures = [...merged.values()].sort((a, b) => b.created_at - a.created_at);
+        renderClientCaptures();
+      } else renderCaptureStatus();
+    }
+  } catch {
+    $("capture-state").textContent = "实时采集状态连接中…";
+  } finally {
+    if (config?.role === "client") liveCaptureTimer = setTimeout(refreshLiveCapture, 200);
+  }
+}
 function currentCapture() {
-  return (
-    captures.find((c) =>
-      ["STARTING", "RECORDING", "STOPPING", "RECOVERY_REQUIRED"].includes(c.state),
-    ) ||
-    captures.find((c) => c.state === "REVIEW" && sessionCaptures.has(c.id))
+  if (liveCapture !== undefined) {
+    return liveCapture && ["STARTING", "RECORDING", "STOPPING", "RECOVERY_REQUIRED"].includes(liveCapture.state) ? liveCapture : null;
+  }
+  return captures.find((c) =>
+    ["STARTING", "RECORDING", "STOPPING", "RECOVERY_REQUIRED"].includes(c.state),
   );
 }
 function updateCaptureClock() {
   const current = currentCapture();
-  if (["STARTING", "STOPPING"].includes(current?.state)) {
-    $("capture-duration").textContent = names[current.state];
+  if (liveCaptureReceivedAt && performance.now() - liveCaptureReceivedAt > 1000) {
+    $("capture-duration").textContent = "状态更新中";
+    $("capture-state").textContent = "状态连接中";
+    $("capture-state").title = "状态连接中";
+    $("capture-status-bar").dataset.state = "STALE";
+    renderCaptureQuality(null, true);
     return;
   }
-  const elapsed = current?.started_at ? Math.max(0, (current.stopped_at || Date.now()/1000) - current.started_at) : 0;
+  if (current?.state === "STARTING") {
+    $("capture-duration").textContent = "—";
+    return;
+  }
+  const clockNow = liveCaptureServerTime ? liveCaptureServerTime + (performance.now() - liveCaptureReceivedAt)/1000 : Date.now()/1000;
+  const elapsed = current?.started_at ? Math.max(0, (current.stopped_at || clockNow) - current.started_at) : 0;
   $("capture-duration").textContent = String(Math.floor(elapsed/60)).padStart(2,"0") + ":" + String(Math.floor(elapsed%60)).padStart(2,"0");
 }
 const normalizedName = (v) => v.normalize("NFKC").trim().replace(/\s+/g, " ");
 function updateClientDatasetSummary() {
   const name = normalizedName($("dataset-name").value);
+  const collector = normalizedName($("collector-name").value);
   $("capture-dataset-summary").textContent = name
-    ? `当前数据集：${name}。保留的每次采集作为一个 episode 加入，instruction 在 Server 转换时填写。`
-    : "选择已有数据集或输入新名称；同名任务持续追加 episodes。";
+    ? `数据集：${name}${collector ? "-" + collector : ""}。下一条开始录制时，自动上传上一条未删除的 episode。`
+    : "填写数据集和数采员名称；按“数据集-数采员”命名。";
 }
 $("dataset-name").oninput = updateClientDatasetSummary;
+const hasRecordedEpisode = (row) => Boolean(row.started_at) || Number(row.frames) > 0;
+let datasetPage = 0;
+const datasetPageSize = 5;
+$("dataset-prev").onclick = () => { datasetPage = Math.max(0, datasetPage - 1); renderClientDatasets(); };
+$("dataset-next").onclick = () => { datasetPage += 1; renderClientDatasets(); };
 function renderClientDatasets() {
-  const names = [...new Set(captures.map((c) => c.dataset_name || c.instruction))];
+  const names = [...new Set(captures.map((c) => c.task_name || c.dataset_name || c.instruction))];
   const options = names.map((name) => `<option value="${esc(name)}"></option>`).join("");
   if ($("dataset-names").innerHTML !== options) $("dataset-names").innerHTML = options;
   if (!$("dataset-name").dataset.initialized) {
@@ -376,70 +695,203 @@ function renderClientDatasets() {
     if (!$("dataset-name").value && names.length) $("dataset-name").value = names[0];
   }
   const groups = new Map();
-  for (const row of captures) {
+  for (const row of captures.filter(hasRecordedEpisode)) {
     const id = row.collection_id || row.id;
     if (!groups.has(id)) groups.set(id, []);
     groups.get(id).push(row);
   }
-  $("client-dataset-list").innerHTML = groups.size ? [...groups].map(([id, rows]) => {
+  const entries = [...groups];
+  const pages = Math.max(1, Math.ceil(entries.length / datasetPageSize));
+  datasetPage = Math.min(datasetPage, pages - 1);
+  const visible = entries.slice(datasetPage * datasetPageSize, (datasetPage + 1) * datasetPageSize);
+  $("dataset-prev").disabled = datasetPage === 0;
+  $("dataset-next").disabled = datasetPage === pages - 1;
+  $("dataset-page-label").textContent = `第 ${datasetPage + 1} / ${pages} 页 · 共 ${entries.length} 个数据集`;
+  $("client-dataset-list").innerHTML = visible.length ? visible.map(([id, rows]) => {
     const c = rows[0];
-    return `<tr><td><strong class="task-name">${esc(c.dataset_name || c.instruction)}</strong><span class="sub">${esc(id.slice(0, 12))}</span></td><td>${rows.filter((r) => r.state === "SEALED").length} / ${rows.filter((r) => r.upload_state === "ACKED").length}<span class="sub">${rows.length} 次采集，含待处理和已丢弃</span></td><td>${esc(c.remote_target)}/${esc(c.remote_prefix || "")}<span class="sub">本地 ${esc(c.local_root)}</span></td><td><button type="button" class="secondary" data-use-dataset="${esc(id)}">继续采集</button></td></tr>`;
-  }).join("") : '<tr><td colspan="4" class="empty">填写数据集名称，开始第一段采集。</td></tr>';
+    return `<tr><td><strong class="task-name">${esc(c.dataset_name || c.instruction)}</strong><span class="sub">${esc(id.slice(0, 12))}</span></td><td>${rows.filter((r) => r.state === "SAVED").length}<span class="sub">${rows.filter((r) => r.state === "RECORDING").length} 个录制中 · ${rows.filter((r) => r.state === "DISCARDED").length} 个已删除</span></td><td>${esc(c.data_path || "—")}</td></tr>`;
+  }).join("") : '<tr><td colspan="3" class="empty">填写任务名称，开始第一段采集。</td></tr>';
   updateClientDatasetSummary();
 }
+let episodePage = 0;
+const episodePageSize = 10;
+$("capture-episode-prev").onclick = $("episode-prev").onclick = () => { episodePage = Math.max(0, episodePage - 1); renderClientEpisodes(); };
+$("capture-episode-next").onclick = $("episode-next").onclick = () => { episodePage += 1; renderClientEpisodes(); };
+function renderClientEpisodes() {
+  const groups = new Map();
+  captures.filter(hasRecordedEpisode).sort((a, b) => (a.created_at || 0) - (b.created_at || 0)).forEach((row) => {
+    const id = row.collection_id || row.dataset_name || row.id;
+    if (!groups.has(id)) groups.set(id, []);
+    groups.get(id).push(row);
+  });
+  const entries = [];
+  for (const rows of groups.values()) {
+    rows.forEach((row, index) => entries.push({row, number: index + 1}));
+  }
+  entries.sort((a, b) => (b.row.created_at || 0) - (a.row.created_at || 0));
+  const kept = entries.filter(({row}) => row.state === "SAVED" && row.upload_state !== "ACKED").length;
+  const uploaded = entries.filter(({row}) => row.state === "SAVED" && row.upload_state === "ACKED").length;
+  const deleted = entries.filter(({row}) => row.state === "DISCARDED").length;
+  const waiting = captures.some((row) => row.state === "STARTING" && row.start_pending && !hasRecordedEpisode(row));
+  $("capture-episode-summary").textContent = $("client-episode-summary").textContent = `${entries.length} 个 episodes · ${kept} 个已保存 · ${uploaded} 个已上传${deleted ? ` · ${deleted} 个已删除` : ""}${waiting ? " · 等待 data[0] 录制下一条" : ""}`;
+  const pages = Math.max(1, Math.ceil(entries.length / episodePageSize));
+  episodePage = Math.min(episodePage, pages - 1);
+  const visible = entries.slice(episodePage * episodePageSize, (episodePage + 1) * episodePageSize);
+  $("capture-episode-prev").disabled = $("episode-prev").disabled = episodePage === 0;
+  $("capture-episode-next").disabled = $("episode-next").disabled = episodePage === pages - 1;
+  $("capture-episode-page-label").textContent = $("episode-page-label").textContent = `第 ${episodePage + 1} / ${pages} 页 · 共 ${entries.length} 条`;
+  const episodeMarkup = visible.length
+    ? visible.map(({row, number}) => {
+      const name = row.published_path ? row.published_path.split("/").pop().replace(/\.hdf5$/, "") : `Episode ${number}`;
+      const quality = row.capture_quality;
+      const historicalWarning = ["warning", "stalled", "error"].includes(quality?.state);
+      const qualitySummary = quality?.error || `录制期间存在帧间隔告警，最大 ${Math.round(Math.max(0, ...(quality?.streams || []).map(stream => stream.max_gap_ms || 0)))} ms。转换结果以本条检查报告为准。`;
+      const date = row.started_at || row.created_at;
+      const duration = row.started_at && row.stopped_at ? `${Math.max(0, row.stopped_at - row.started_at).toFixed(1)} 秒` : "";
+      return `<article class="capture-episode${row.state === "DISCARDED" ? " is-discarded" : ""}">
+        <div class="episode-card-content"><div class="episode-card-title"><strong>${esc(name)}</strong><time>${date ? esc(new Date(date * 1000).toLocaleString("zh-CN")) : "—"}</time>${duration ? `<span>${esc(duration)}</span>` : ""}</div>
+        <p class="episode-card-task" title="${esc(row.dataset_name || row.instruction || "")}">${esc(row.dataset_name || row.instruction || "未命名任务")}<span> · ${esc(row.collector_name || "未填写数采员")}</span></p>
+        <div class="episode-card-status">${captureBadge(row)}${row.delete_error || row.error ? `<span class="job-error">${esc(row.delete_error || row.error)}</span>` : ""}${uploadSummary(row)}</div></div>
+        <div class="episode-card-actions">${controls(row)}</div>
+        <details class="episode-card-details"><summary>数据详情</summary>${historicalWarning ? `<p class="small">历史采集质量 · ${esc(qualitySummary)}</p>` : ""}<div class="episode-path"><code>${esc(capturePath(row))}</code><button class="secondary" data-copy-path="${esc(capturePath(row))}" type="button">复制路径</button></div></details>
+      </article>`;
+    }).join("")
+    : '<p class="empty">还没有录制记录。按 0 开始第一条采集。</p>';
+  for (const id of ["client-episode-list", "capture-episode-list"]) {
+    const list = $(id);
+    // Keep scroll position and open details stable during unchanged polls.
+    if (list.dataset.renderedEpisodes !== episodeMarkup) {
+      list.innerHTML = episodeMarkup;
+      list.dataset.renderedEpisodes = episodeMarkup;
+    }
+  }
+}
 function captureBadge(c) {
+  if (c.state === "STARTING" && c.start_pending) return '<span class="badge">等待录制</span>';
+  if (c.state === "DISCARDED") return badge("DISCARDED");
+  if (c.delete_pending) return '<span class="badge">等待安全删除</span>';
+  if (c.delete_error) return '<span class="badge error">删除失败</span>';
+  if (c.state === "SAVED" && !c.capture_failed) {
+    if (c.conversion_state === "QUEUED") return '<span class="badge">原始数据已保存 · 等待转换</span>';
+    if (c.conversion_state === "RUNNING") return '<span class="badge">原始数据已保存 · 正在转换</span>';
+    if (c.conversion_state === "FAILED") return '<span class="badge error">原始数据已保存 · 转换失败</span>';
+    if (c.upload_state === "QUEUED") return '<span class="badge">等待上传</span>';
+    if (["ACKED", "UPLOADING", "RETRY"].includes(c.upload_state)) return badge(c.upload_state);
+  }
   return c.capture_failed
-    ? '<span class="badge error">采集失败</span>'
+    ? `<span class="badge error">${c.state === "SAVED" ? "已保存 · 采集异常" : "采集异常"}</span>`
     : badge(c.state);
 }
-function controls(c) {
-  const buttons = [];
-  if (["RECORDING", "RECOVERY_REQUIRED"].includes(c.state))
-    buttons.push(
-      `<button class="secondary" data-capture="${c.id}" data-op="stop">结束录制</button>`,
-    );
-  if (["RECORDING", "REVIEW", "RECOVERY_REQUIRED"].includes(c.state))
-    buttons.push(
-      `<button class="danger" data-capture="${c.id}" data-op="discard">丢弃</button>`,
-    );
-  if (c.state === "REVIEW" && !c.capture_failed)
-    buttons.push(
-      `<button class="primary" data-capture="${c.id}" data-op="keep">保留并上传</button>`,
-    );
-  if (c.upload_state === "RETRY")
-    buttons.push(
-      `<button class="secondary" data-capture="${c.id}" data-op="retry-upload">重试上传</button>`,
-    );
-  if (c.state === "SEALED")
-    buttons.push(`<a class="secondary" href="#replay?capture=${encodeURIComponent(c.id)}">回放</a>`);
-  return `<div class="action-row">${buttons.join("").replaceAll("<button ", busy ? "<button disabled " : "<button ") || '<span class="muted">—</span>'}</div>`;
+const episodeActions = new Set();
+async function episodeAction(id, fn) {
+  if (episodeActions.has(id)) return;
+  episodeActions.add(id);
+  renderClientEpisodes();
+  try { await fn(); } catch (e) { notice(e.message, true); }
+  finally { episodeActions.delete(id); renderClientEpisodes(); void refresh(); }
 }
-$("capture-form").onsubmit = (e) => {
-  e.preventDefault();
-  action(async () => {
-    if (!requestKey)
-      requestKey = Array.from(crypto.getRandomValues(new Uint8Array(16)), (b) =>
-        b.toString(16).padStart(2, "0"),
-      ).join("");
-    const data = {
-      dataset_name: $("dataset-name").value,
-      idempotency_key: requestKey,
-      local_root: $("local-root").value,
-      local_prefix: $("local-prefix").value.trim(),
-      remote_target: $("remote-target").value,
-      remote_prefix: $("remote-prefix").value.trim(),
-    };
-    $("start-button").disabled = true;
-    notice("正在请求开始采集，等待机器人确认…");
-    const c = await api("/api/captures/start", "POST", data);
-    acceptCaptures([c]);
-    sessionCaptures.add(c.id);
-    requestKey = null;
-    if (c.state !== "RECORDING")
-      throw Error(c.error || "启动未确认，请查看会话状态，勿重复启动");
-    notice("采集已开始。保留后作为一个 episode 加入当前数据集并上传。");
-  });
-};
+function controls(c) {
+  if (c.state === "DISCARDED") return '<span class="muted">—</span>';
+  const retry = c.upload_state === "RETRY" && !c.discard_requested
+    ? `<button class="secondary" data-capture="${esc(c.id)}" data-op="retry-upload">重试上传</button> ` : "";
+  const reconvert = c.state === "SAVED" && c.conversion_state === "FAILED" && !c.capture_failed && !c.discard_requested
+    ? `<button class="secondary" data-capture="${esc(c.id)}" data-op="retry-convert-upload"${busy || episodeActions.has(c.id) || c.delete_pending ? " disabled" : ""}>重新转换并上传</button> ` : "";
+  return reconvert + retry + window.ClientVideo.button(c) + `<button class="danger" data-capture="${esc(c.id)}" data-op="delete"${busy || episodeActions.has(c.id) || c.delete_pending ? " disabled" : ""}>删除</button>`;
+}
+window.addEventListener("video-download-changed", () => {
+  if (config?.role === "client") renderClientEpisodes();
+});
+function uploadSummary(c) {
+  if (c.state !== "SAVED" || c.capture_failed) return "";
+  if (c.conversion_error) return `<span class="sub job-error">${esc(c.conversion_error)}</span>`;
+  if (["QUEUED", "RUNNING"].includes(c.conversion_state)) return `<span class="sub">${c.conversion_retry_upload ? "已请求重新转换，完成后自动上传" : "后台转换中，可继续采集；确认后等待转换完成再上传"}</span>`;
+  if (!c.upload_state || c.upload_state === "NONE") return '<span class="sub">待确认：可删除，下一条录制开始后自动上传</span>';
+  return (["UPLOADING", "RETRY"].includes(c.upload_state) ? `<span class="sub">${bytes(c.uploaded_bytes || 0)} / ${bytes(c.total_bytes || 0)}</span>` : "")
+    + (c.upload_error ? `<span class="sub job-error">${esc(c.upload_error)}</span>` : "");
+}
+function capturePayload() {
+  if (!$("dataset-name").value.trim()) throw Error("请填写任务名称");
+  if (!$("collector-name").value.trim()) throw Error("请填写数采员名称");
+  if (!$("data-path").value.trim()) throw Error("请填写或选择数据路径");
+  if (!requestKey)
+    requestKey = Array.from(crypto.getRandomValues(new Uint8Array(16)), (b) =>
+      b.toString(16).padStart(2, "0"),
+    ).join("");
+  return {
+    dataset_name: $("dataset-name").value.trim(),
+    collector_name: $("collector-name").value.trim(),
+    data_path: $("data-path").value.trim(),
+    idempotency_key: requestKey,
+    continuous: !!config?.continuous_capture,
+  };
+}
+function showControlMode(row) {
+  window.ClientInference?.setControlMode?.(row);
+}
+async function ensureControlMode(mode, force = false) {
+  if (!config?.mode_switching_enabled) return;
+  const state = await api("/api/control-mode");
+  const result = force || state.mode !== mode || state.error || state.transition_required
+    ? await api("/api/control-mode", "POST", {mode}) : state;
+  showControlMode(result);
+  return result;
+}
+window.addEventListener("control-mode-changed", event => showControlMode(event.detail));
+async function prepareCapture() {
+  if (config?.recording_enabled === false) throw Error("当前工作台采集已暂停。");
+  if (window.RobotControls?.isBusy()) throw Error("请等待顶部机械臂操作完成。");
+  const data = capturePayload();
+  await ensureControlMode("capture");
+  const health = await api("/api/health");
+  if (!health.ready) throw Error("设备观测尚未就绪，请使用顶部机械臂使能恢复设备。");
+  const selection = await api("/api/capture-destination", "POST", data);
+  config.capture_destination = selection.destination;
+  if (selection.capture) acceptCaptures([selection.capture]);
+  const c = selection.capture?.start_pending ? selection.capture : await api("/api/captures/start", "POST", data);
+  acceptCaptures([c]); requestKey = null;
+  if (c.state === "STARTING" && c.start_pending) {
+    notice(config.continuous_capture ? "连续采集已就绪：按 data[0] 开始、data[1] 回位保存，保存后自动等待下一条。" : "采集已准备，等待按键开始录制。");
+  } else if (c.state === "RECORDING") notice("采集已开始。");
+  else throw Error(c.error || "未能进入采集准备状态");
+  void window.RobotControls?.refresh();
+}
+$("capture-form").onsubmit = event => {event.preventDefault(); $("capture-ready").click();};
+$("capture-ready").onclick = () => action(prepareCapture);
+window.addEventListener("robot-controls-changed", () => {if (config?.role === 'client') renderClientCaptures();});
+
+async function captureShortcut(key) {
+  if (key === "2") {
+    if (!$("capture-form").reportValidity()) return;
+    if (currentCapture()) throw Error("已有采集，请先保存或丢弃。");
+    await prepareCapture();
+    return;
+  }
+  const current = currentCapture();
+  if (!current || !["RECORDING", "RECOVERY_REQUIRED"].includes(current.state))
+    throw Error("当前没有可结束的采集。");
+  notice(key === "1" ? "正在丢弃数据…" : "正在保存数据…");
+  const row = await api(`/api/captures/${current.id}/${key === "1" ? "discard" : "stop"}`, "POST");
+  acceptCaptures([row]);
+  if (row.state !== (key === "1" ? "DISCARDED" : "SAVED") || (key === "3" && row.capture_failed))
+    throw Error(row.error || "采集结束未确认，请检查状态。");
+  notice(key === "1" ? "当前数据已丢弃。" : "当前数据已保存。");
+}
+// Capture keyboard shortcuts: never operate while typing, switching tabs or busy.
+document.addEventListener("keydown", event => {
+  if (config?.role !== "client" || clientTab !== "capture" || document.hidden ||
+      $("app-view").hidden || $("workspace").inert ||
+      event.defaultPrevented || event.repeat || event.isComposing ||
+      event.ctrlKey || event.altKey || event.metaKey || event.shiftKey ||
+      event.target.isContentEditable || event.target.closest("input, textarea, select, [role='textbox'], dialog")) return;
+  if (!["1", "2", "3"].includes(event.key)) return;
+  event.preventDefault();
+  if (busy || window.RobotControls?.isBusy()) {
+    notice("请等待当前操作完成。");
+    return;
+  }
+  void action(() => captureShortcut(event.key));
+});
+
 document.addEventListener("click", (e) => {
   const copy = e.target.closest("[data-copy-path]");
   if (copy) {
@@ -447,39 +899,26 @@ document.addEventListener("click", (e) => {
       navigator.clipboard.writeText(copy.dataset.copyPath).then(() => notice("已复制服务器数据集路径。")).catch(() => notice("无法自动复制，请选中显示的路径手动复制。", true));
     } else notice("请选中显示的路径手动复制（当前浏览器不支持自动复制）。");
   }
-  const dataset = e.target.closest("[data-use-dataset]");
-  if (dataset) {
-    const row = captures.find((c) => (c.collection_id || c.id) === dataset.dataset.useDataset);
-    if (row) {
-      $("dataset-name").value = row.dataset_name || row.instruction;
-      $("local-root").value = row.local_root;
-      $("local-prefix").value = row.local_prefix || "";
-      $("remote-target").value = row.remote_target;
-      $("remote-prefix").value = row.remote_prefix || "";
-      updateLocalPath(); updateClientDatasetSummary();
-      $("capture-form").scrollIntoView({behavior: "smooth", block: "center"});
-    }
-  }
   const b = e.target.closest("[data-op]");
-  if (b)
-    action(async () => {
+  if (b && ["delete", "retry-upload", "retry-convert-upload"].includes(b.dataset.op))
+    episodeAction(b.dataset.capture, async () => {
       if (
-        b.dataset.op === "discard" &&
+        b.dataset.op === "delete" &&
         !confirm(
-          "确认丢弃本次采集？若正在录制，会先停止。数据移入隔离目录，不会上传。",
+          "确认删除该片段？将立即标记为已删除并取消上传，不等待保存或转换。录制中的片段会结束，不触发机械臂回位。",
         )
       )
         return;
       b.disabled = true;
-      notice(b.dataset.op === "keep" ? "正在提交保留请求…" : "正在等待机器人确认操作…");
+      notice(b.dataset.op === "delete" ? "正在标记删除并取消上传…" : b.dataset.op === "retry-convert-upload" ? "正在加入重新转换队列…" : "正在加入上传队列…");
       const c = await api(
         `/api/captures/${b.dataset.capture}/${b.dataset.op}`,
         "POST",
       );
       acceptCaptures([c]);
-      if (c.state === "SEALING") notice("已保留，后台校验后自动上传。现在可以采集下一条。");
-      else if (c.error) notice(c.error, true);
-      else notice("会话已更新：" + (names[c.state] || c.state));
+      if (c.delete_pending) notice("正在结束并删除当前片段，不进行格式转换，也不触发机械臂回位。请手动放回合适位置，再按开始键录制下一条。");
+      else if (c.error && c.state !== "DISCARDED") notice(c.error, true);
+      else notice(b.dataset.op === "delete" ? "会话已更新：" + (names[c.state] || c.state) : b.dataset.op === "retry-convert-upload" ? "已加入重新转换队列，成功后自动上传。" : "已加入后台上传队列。");
     });
   const p = e.target.closest("[data-process]");
   if (p)
@@ -561,58 +1000,80 @@ document.addEventListener("click", (e) => {
       $("log-output").textContent = logText;
     });
 });
+function captureEpisodeName(row, rows) {
+  const published = value => (value.published_path || value.published_raw_path || "").split("/").pop().match(/^episode([1-9][0-9]*)\.(?:hdf5|raw)$/);
+  const own = published(row);
+  if (own) return `episode${own[1]}`;
+  const same = rows.filter(value => row.data_path ? value.data_path === row.data_path : value.collection_id === row.collection_id);
+  const allocated = Math.max(0, ...same.map(value => Number(published(value)?.[1] || 0)));
+  const pending = same.filter(value => !published(value) && value.state !== "DISCARDED" && hasRecordedEpisode(value))
+    .sort((a, b) => (a.created_at || 0) - (b.created_at || 0));
+  return `episode${allocated + Math.max(1, pending.findIndex(value => value.id === row.id) + 1)}`;
+}
+function captureStatusText(active, rows) {
+  if (active?.capture_failed || active?.state === "RECOVERY_REQUIRED") return "采集异常";
+  if (active?.state === "RECORDING" && active.save_requested_at) return "回位中 · 仍在录制";
+  if (active?.state === "RECORDING") return "录制中";
+  if (active?.state === "STOPPING") return active.delete_pending ? "已结束 · 删除中" : "已结束 · 保存中";
+  if (active?.state === "STARTING") return "已就绪 · 按 0 开始";
+  return "采集空闲";
+}
+function renderCaptureQuality(quality, stale = false) {
+  const panel = $("capture-quality");
+  const state = quality?.state;
+  panel.hidden = stale || !["warning", "stalled", "error"].includes(state);
+  if (panel.hidden) {
+    panel.open = false;
+    return;
+  }
+  panel.dataset.state = state;
+  const titles = {warning: "帧缺口", stalled: "传感器消息中断", error: "原始数据写入异常"};
+  $("capture-quality-state").textContent = titles[state];
+  const streams = quality?.streams || [];
+  const worst = [...streams].sort((a, b) => b.max_gap_ms - a.max_gap_ms)[0];
+  const stopped = streams.filter(stream => stream.stalled);
+  let summary;
+  if (state === "error") summary = quality.error;
+  else if (state === "stalled") summary = stopped.map(stream => `${stream.label} ${Math.round(stream.age_ms)} ms 无消息`).join(" · ");
+  else if (state === "warning") summary = `${worst.label} 最大 ${Math.round(worst.max_gap_ms)} ms · 本条累计 ${streams.reduce((sum, stream) => sum + stream.gap_count, 0)} 处`;
+  $("capture-quality-summary").textContent = summary;
+  $("capture-quality-streams").innerHTML = streams.map(stream => `<div class="capture-stream" data-warning="${stream.gap_count > 0 || stream.stalled}"><strong>${esc(stream.label)}</strong><span>${Number(stream.rate_hz).toFixed(1)} Hz</span><span>最大 ${Math.round(stream.max_gap_ms)} ms · ${stream.gap_count} 处缺口</span></div>`).join("");
+  $("capture-quality-note").textContent = quality ? `消息时间戳间隔或接收间隔超过 ${quality.threshold_ms} ms 时提示，包含相机与关节。当前条已出现的缺口会保留；转换结果以服务器检查为准。` : "";
+}
 function renderClientCaptures() {
   const rows = captures;
   renderClientDatasets();
-  const active = rows.find((c) =>
-    ["STARTING", "RECORDING", "STOPPING", "RECOVERY_REQUIRED"].includes(
-      c.state,
-    ),
-  );
-  for (const row of rows)
-    if (
-      ["STARTING", "RECORDING", "STOPPING", "RECOVERY_REQUIRED"].includes(
-        row.state,
-      )
-    )
-      sessionCaptures.add(row.id);
-  // A stale REVIEW capture from an earlier visit must not hijack the panel:
-  // only show it here when this page session actually recorded it. Anything
-  // else stays in the list below, where keep/discard still work.
-  const current =
-    active ||
-    rows.find((c) => c.state === "REVIEW" && sessionCaptures.has(c.id));
-  $("start-button").disabled = !!active || busy;
-  $("health-label").textContent = active
-    ? "● " + (names[active.state] || active.state)
-    : clientHealth?.ready
-      ? "● 采集适配器就绪"
-      : clientHealth ? "○ 适配器尚未就绪" : "○ 健康检查待更新";
-  $("capture-state").textContent = !current
-    ? "就绪"
-    : current.capture_failed
-      ? "采集失败，只能丢弃"
-      : names[current.state];
+  renderClientEpisodes();
+  renderCaptureStatus();
+}
+function renderCaptureStatus() {
+  const rows = captures;
+  const active = currentCapture();
+  const waiting = active?.state === "STARTING" && active.start_pending;
+  $("capture-ready").disabled = config?.recording_enabled === false || busy || !!window.RobotControls?.isBusy() || (!!active && !waiting);
+  $("capture-status-bar").dataset.state = active?.state === "RECORDING" && active.save_requested_at ? "RETURNING" : active?.state || "IDLE";
+  const state = captureStatusText(active, rows);
+  $("capture-state").textContent = state;
+  $("capture-state").title = state;
+  $("capture-context").textContent = active
+    ? `${active.dataset_name || active.task_name || active.instruction || "未命名数据集"} · ${captureEpisodeName(active, rows)}`
+    : "按 2 开始采集";
+  renderCaptureQuality(active?.capture_quality);
+  const recent = lastCompletedCapture;
+  if (recent) {
+    const stored = captures.find(row => row.id === recent.id) || {};
+    const row = {...recent, ...stored, state: recent.state, started_at: recent.started_at, stopped_at: recent.stopped_at};
+    const duration = Math.max(0, row.stopped_at - row.started_at).toFixed(1);
+    const stage = row.conversion_state === "FAILED" ? "转换失败，可在列表重试" : row.conversion_state === "DONE" ? "转换完成" : row.conversion_state === "RUNNING" ? "原始数据已保存，正在转换" : row.conversion_state === "QUEUED" ? "原始数据已保存，等待转换" : "原始数据已保存";
+    const failure = row.capture_failed ? " · 采集未完整结束，详情见记录" : "";
+    $("capture-recent").textContent = `上一条 ${captureEpisodeName(row, captures)} · ${duration} 秒 · ${stage}${failure}`;
+    $("capture-recent").dataset.warning = !!row.capture_failed || row.conversion_state === "FAILED";
+  } else {
+    $("capture-recent").textContent = "1 丢弃数据 · 2 开始采集 · 3 保存数据";
+    $("capture-recent").dataset.warning = false;
+  }
   updateCaptureClock();
-  $("session-actions").innerHTML = current
-    ? `<span class="small muted">当前会话 ${esc(current.id.slice(0, 8))}</span>${controls(current)}`
-    : "";
-  $("capture-list").innerHTML = rows.length
-    ? rows
-        .map((c) => {
-          const percent = c.total_bytes
-            ? Math.min(
-                100,
-                Math.round((100 * (c.uploaded_bytes || 0)) / c.total_bytes),
-              )
-            : 0;
-          return `<tr><td><strong class="task-name">${esc(c.dataset_name || c.instruction)}</strong><span class="sub">${esc(c.id.slice(0, 8))} · ${new Date(c.created_at * 1000).toLocaleString("zh-CN")}</span>${c.error ? `<span class="sub job-error">${esc(c.error)}</span>` : ""}</td><td>${captureBadge(c)}</td><td>${esc(c.remote_target)}<span class="sub">${esc(c.remote_prefix || "/")}</span></td><td>${badge(c.upload_state)} ${c.total_bytes ? `<span class="small">${percent}% · ${bytes(c.total_bytes)}</span><div class="progress"><span data-width="${percent}"></span></div>` : ""}${c.upload_error ? `<span class="sub job-error">${esc(c.upload_error)}</span>` : ""}</td><td>${controls(c)}</td></tr>`;
-        })
-        .join("")
-    : '<tr><td colspan="5" class="empty">还没有采集记录。填写任务描述，开始第一段示教。</td></tr>';
-  document
-    .querySelectorAll("[data-width]")
-    .forEach((el) => (el.style.width = el.dataset.width + "%"));
+
 }
 async function refresh() {
   if (!config || polling) return;
@@ -672,11 +1133,13 @@ window.addEventListener("hashchange", () => {
   else if (config?.role === "client") setClientTab(location.hash.slice(1), false);
 });
 function setClientTab(value, updateHistory = true) {
-  const tab = value.split("?")[0] === "replay" ? "replay" : "capture";
+  const requested = value.split("?")[0];
+  const tab = ["capture", "replay", "inference"].includes(requested) ? requested : "capture";
   clientTab = tab;
   if (updateHistory && location.hash !== "#" + value) { location.hash = value; return; }
   $("client-view").hidden = tab !== "capture";
   $("client-replay-panel").hidden = tab !== "replay";
+  $("client-inference-panel").hidden = tab !== "inference";
   document.querySelectorAll("[data-client-tab]").forEach((button) => {
     const active = button.dataset.clientTab === tab;
     button.classList.toggle("active", active);
@@ -684,20 +1147,35 @@ function setClientTab(value, updateHistory = true) {
     if (active) button.setAttribute("aria-current", "page");
     else button.removeAttribute("aria-current");
   });
-  const title = tab === "replay" ? "数据回放" : "采集工作台";
+  const title = {capture: "采集工作台", replay: "数据回放", inference: "模型推理"}[tab];
   $("page-title").textContent = $("current-page").textContent = title;
-  document.title = title + " · BodyPipeline";
-  $("page-eyebrow").textContent = tab === "replay" ? "ROBOT REPLAY" : "TELEOPERATION COLLECTION";
-  $("page-description").textContent = tab === "replay"
-    ? "选择本机 Episode，查看轨迹信息、执行进度和日志。"
-    : "在机器人本地录制，确认保留后可靠上传。";
+  document.title = title + " · Arclient · Imply";
+  $("page-eyebrow").textContent = {capture: "TELEOPERATION COLLECTION", replay: "ROBOT REPLAY", inference: "MODEL INFERENCE"}[tab];
+  $("page-description").textContent = {
+    capture: "录制后本地保存；下一条开始录制时，自动上传上一条未删除的数据。",
+    replay: "选择本机 Episode，查看轨迹信息、执行进度和日志。",
+    inference: "推理控制、DAgger 数据、Rollout 记录与闭环分析，按标签切换。",
+  }[tab];
   $("notice").hidden = true;
   clearTimeout(frameTimer); frameController?.abort();
-  if (tab === "replay") void window.ClientReplay.activate(api, config.robot_id);
-  else {
-    window.ClientReplay.deactivate();
+  window.ClientReplay.deactivate();
+  window.ClientInference.deactivate();
+  window.InferenceTabs?.deactivate();
+  window.ClientTrajectory?.deactivate();
+  window.InferenceTrace?.deactivate();
+  window.ReplayTrace?.deactivate();
+  if (tab === "replay") {
+    void window.ClientReplay.activate(api, config.robot_id, config.profile);
+    window.ReplayTrace?.activate(api, config);
+  }
+  else if (tab === "inference") {
+    $("mode-badge").textContent = config.mode === "mock" ? "MOCK · 模拟监控" : "ROS2 · 模型推理";
+    window.InferenceTabs?.activate(api, config);
+    void window.ClientInference.activate(api, config);
+  } else {
     $("mode-badge").textContent = config.mode === "mock" ? "MOCK · 模拟模式" : "ROS2 · 遥操作";
     void refreshFrames();
+    void window.ClientTrajectory?.activate();
   }
   const wasOpen = $("app-view").classList.contains("sidebar-open");
   setSidebarOpen(false, wasOpen);
@@ -724,7 +1202,7 @@ function setServerTab(tab, updateHistory = true) {
     convert: "填写 instruction，批量转换所选 episodes 为一个 LeRobot 数据集。",
     results: "浏览转换结果、预览多路视频，并查看数据质量报告。",
   }[tab];
-  document.title = title + " · BodyPipeline";
+  document.title = title + " · Arclient · Imply";
   $("job-detail-panel").hidden = !selectedJob || tab !== "results";
   $("demo-warning").hidden = config?.processing_mode !== "demo";
   $("mode-badge").textContent = config?.processing_mode === "demo" ? "DEMO · 演示处理" : "SERVER · 中心服务";
@@ -744,6 +1222,8 @@ function rowRobotType(row) {
   return row.robot_type || row.profile?.robot_type || serverUploads.find((u) => u.id === row.upload_id)?.robot_type || unknownRobotType;
 }
 function robotTypeLabel(type) {
+  const label = (config.runtimes || []).find((r) => r.robot_type === type)?.label;
+  if (label && label !== type) return `${label} · ${type}`;
   return type === unknownRobotType ? "未标注类型（历史数据）" : type === "agilex_aloha" ? "松灵 AgileX ALOHA · agilex_aloha" : type;
 }
 function replaceOptions(element, options, selected) {
@@ -848,9 +1328,12 @@ $("conversion-form").onsubmit = (event) => {
     notice(`数据集 ${row.dataset_name} · ${row.source_count} 个 episodes · ${row.target_format} · ${names[row.state] || row.state}。`);
   });
 };
+function availableRobotTypes(runtimeTypes, records) {
+  return [...new Set([...runtimeTypes, ...records.map(rowRobotType)])].sort();
+}
 function renderServer(uploads, jobs) {
   const runtimeTypes = (config.runtimes || []).map((r) => r.robot_type).filter(Boolean);
-  const types = [...new Set([...runtimeTypes, ...uploads, ...jobs].map(rowRobotType))].sort();
+  const types = availableRobotTypes(runtimeTypes, [...uploads, ...jobs]);
   const oldType = $("server-robot-type").value;
   const type = types.includes(oldType) ? oldType : "";
   if (oldType && !type) {
@@ -954,6 +1437,71 @@ function renderViewerStatus(v) {
 async function poll() {
   if (!config) return;
   await refresh();
-  if (config) timer = setTimeout(poll, 2000);
+  if (config) timer = setTimeout(poll, config.role === "client" ? 10000 : 2000);
 }
+window.addEventListener("client-auth-expired", () => showLogin());
+window.ClientUIUpdate = (() => {
+  const key = 'arclient-ui-update-draft';
+  const build = document.querySelector('meta[name="arclient-ui-build"]')?.content;
+  let saved = null, candidate = null, checking = false, reloadBuild = null, lastInput = Date.now();
+  try { saved = JSON.parse(sessionStorage.getItem(key) || 'null'); sessionStorage.removeItem(key); } catch {}
+  function takeDraft(section) {
+    if (!saved || saved.build !== build || Date.now() - saved.at > 300000 || saved.user !== $('session-user').textContent) return null;
+    const value = saved[section]; delete saved[section]; return value;
+  }
+  function localIdle() {
+    return config?.role === 'client' && !document.hidden && !uiWrites && !busy
+      && !window.RobotControls?.isBusy() && !window.ClientInference?.isBusy()
+      && !window.ClientRollout?.isBusy() && !document.querySelector('dialog[open]')
+      && !document.activeElement?.matches('input,textarea,select,[contenteditable="true"]')
+      && Date.now() - lastInput >= 15000;
+  }
+  function serverIdle(arm, inference, recordings, rollout, replay) {
+    return arm && !arm.operation && !arm.mode?.switching
+      && inference?.connected && !inference.activity_uncertain
+      && !['preparing','arm_operation','inference_active','stage2_active','dagger_active','rlt_session_active','automatic_rlt'].some(name => inference[name])
+      && Array.isArray(recordings) && !recordings.some(row => ['STARTING','RECORDING','STOPPING','RECOVERY_REQUIRED'].includes(row.state))
+      && rollout && !rollout.current && replay && typeof replay.state === 'string'
+      && !['PREPARING','RUNNING','STOPPING','RECOVERY_REQUIRED'].includes(replay.state);
+  }
+  function hint(text) {
+    let label = $('client-update-state');
+    if (!label) { label = document.createElement('span'); label.id = 'client-update-state'; label.className = 'small muted'; label.setAttribute('role','status'); $('session-user').after(label); }
+    label.textContent = text;
+  }
+  function saveDraft(targetBuild = build) {
+    if (config?.role !== 'client') return;
+    const draft = {build:targetBuild, at:Date.now(), user:$('session-user').textContent,
+      capture:Object.fromEntries(['dataset-name','collector-name','data-path'].map(id => [id,$(id).value])),
+      inference:window.ClientInference?.getDraft(), rollout:window.ClientRollout?.getDraft()};
+    sessionStorage.setItem(key, JSON.stringify(draft));
+  }
+  async function check() {
+    if (checking || !build || config?.role !== 'client' || document.hidden) return;
+    checking = true;
+    const controller = new AbortController(), timeout = setTimeout(() => controller.abort(), 10000);
+    try {
+      const response = await fetch('/?ui-update=' + Date.now(), {cache:'no-store',signal:controller.signal});
+      if (!response.ok) return;
+      const html = new DOMParser().parseFromString(await response.text(), 'text/html');
+      const next = html.querySelector('meta[name="arclient-ui-build"]')?.content;
+      if (!next || next === build) {candidate = null; return;}
+      hint('界面更新已准备 · 空闲时自动应用');
+      if (candidate !== next) {candidate = next; return;}
+      if (!localIdle()) return;
+      const states = await Promise.all(['/api/arm/status','/api/inference/status','/api/capture-status','/api/inference/rollouts','/api/replay/status'].map(path => api(path)));
+      if (!serverIdle(...states) || !localIdle()) return;
+      try { saveDraft(next); reloadBuild = next; } catch {hint('界面更新等待保存当前输入'); return;}
+      hint('正在应用界面更新…');
+      location.reload();
+    } catch { /* Retry on the next tick; never reload with unknown activity. */ }
+    finally {clearTimeout(timeout); checking = false;}
+  }
+  for (const event of ['pointerdown','keydown','input']) document.addEventListener(event, () => {lastInput = Date.now();}, {passive:true});
+  window.addEventListener('pagehide', () => {try {saveDraft(reloadBuild || build);} catch {}});
+  window.addEventListener('online', () => void check());
+  document.addEventListener('visibilitychange', () => {if (!document.hidden) void check();});
+  setInterval(() => void check(), 30000);
+  return {takeDraft};
+})();
 boot();
