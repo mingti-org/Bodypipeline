@@ -1,0 +1,109 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1280" height="340" viewBox="0 0 1280 340" role="img" aria-labelledby="title description">
+  <title id="title">BodyPipeline</title>
+  <desc id="description">From teleoperation to LeRobot datasets. A jointed robot arm grasps a cube beside a trace of its motion.</desc>
+  <defs>
+    <linearGradient id="background" x2="1" y2=".32">
+      <stop stop-color="#091427"/>
+      <stop offset=".65" stop-color="#102651"/>
+      <stop offset="1" stop-color="#152044"/>
+    </linearGradient>
+    <radialGradient id="focus">
+      <stop stop-color="#3255c8" stop-opacity=".7"/>
+      <stop offset="1" stop-color="#2941a1" stop-opacity="0"/>
+    </radialGradient>
+    <linearGradient id="fade">
+      <stop stop-color="white" stop-opacity="0"/>
+      <stop offset=".6" stop-color="white"/>
+    </linearGradient>
+    <linearGradient id="alloy" x2=".2" y2="1">
+      <stop stop-color="#fff"/>
+      <stop offset=".42" stop-color="#d8e7ff"/>
+      <stop offset="1" stop-color="#83a1ef"/>
+    </linearGradient>
+    <linearGradient id="cobalt" x2=".6" y2="1">
+      <stop stop-color="#91caff"/>
+      <stop offset=".45" stop-color="#557bff"/>
+      <stop offset="1" stop-color="#364ed0"/>
+    </linearGradient>
+    <pattern id="grid" width="32" height="32" patternUnits="userSpaceOnUse">
+      <path d="M0 32V0H32" stroke="#8cafff" stroke-opacity=".22" fill="none"/>
+      <circle r="1.5" fill="#b4ceff" fill-opacity=".37"/>
+    </pattern>
+    <mask id="feather"><rect width="1280" height="340" fill="url(#fade)"/></mask>
+    <clipPath id="bounds"><rect width="1280" height="340" rx="22"/></clipPath>
+    <g id="joint">
+      <circle r="37" fill="#162a64" stroke="#8eaefc" stroke-width="2"/>
+      <circle r="33" fill="url(#alloy)"/>
+      <circle r="25" fill="#233e89" stroke="#eff6ff" stroke-width="2"/>
+      <circle r="19" fill="url(#cobalt)"/>
+      <path d="M-11 0H11M0-11V11" stroke="#b7deff" stroke-width="1.5"/>
+      <circle r="4" fill="#fff"/>
+    </g>
+    <g id="cross" fill="none" stroke="#adc9ff" stroke-width="1.5">
+      <path d="M-6 0H6M0-6V6"/>
+    </g>
+  </defs>
+  <g clip-path="url(#bounds)">
+    <rect width="1280" height="340" fill="url(#background)"/>
+    <ellipse cx="950" cy="198" rx="470" ry="315" fill="url(#focus)"/>
+    <rect width="1280" height="340" fill="url(#grid)" mask="url(#feather)"/>
+    <g fill="none" stroke="#91bdff">
+      <circle cx="1108" cy="215" r="181" stroke-dasharray="3 7" opacity=".65"/>
+      <circle cx="1108" cy="215" r="193" opacity=".18"/>
+      <path d="M672 285H1232M813 54V297M1001 44V285" opacity=".38" stroke-dasharray="5 6"/>
+      <path d="M605 234C690 234 690 78 813 78S914 190 1001 190" stroke-dasharray="4 7" opacity=".75"/>
+      <path d="M538 275C663 275 666 143 813 143" stroke-width="2" opacity=".65"/>
+      <path d="M585 275C680 275 696 211 813 211" stroke-width="2" stroke="#62f1d0" opacity=".7"/>
+    </g>
+    <g fill="#0b1b44" stroke-width="2">
+      <circle cx="702" cy="181" r="5" stroke="#a9d7ff"/>
+      <circle cx="731" cy="224" r="5" stroke="#62f1d0"/>
+      <circle cx="813" cy="78" r="5" stroke="#a9d7ff"/>
+    </g>
+    <use href="#cross" x="640" y="64"/>
+    <use href="#cross" x="1216" y="64"/>
+    <use href="#cross" x="1216" y="285"/>
+    <ellipse cx="1108" cy="285" rx="105" ry="12" fill="#071024" opacity=".42"/>
+    <path d="M1068 271L1078 222H1138L1148 271Z" fill="url(#alloy)"/>
+    <path d="M1073 253H1143L1146 264H1070Z" fill="#3555c3"/>
+    <rect x="1046" y="266" width="124" height="17" rx="5" fill="url(#cobalt)" stroke="#bbd7ff" stroke-width="2"/>
+    <path d="M1059 276H1157" stroke="#162c71" stroke-width="3"/>
+    <g transform="translate(1108 215) rotate(-129.5)">
+      <rect x="0" y="-31" width="168" height="62" rx="25" fill="#253b94"/>
+      <path d="M0-35L170-28V27L0 35Z" fill="url(#alloy)" stroke="#d6eaff" stroke-width="2"/>
+      <path d="M32 18L139 14V28L32 34Z" fill="#6885db"/>
+      <rect x="49" y="-15" width="77" height="14" rx="7" fill="#354d9e"/>
+      <path d="M58-8H91" stroke="#75ffe1" stroke-width="4" stroke-linecap="round"/>
+    </g>
+    <g transform="translate(813 143) rotate(-17.7)">
+      <path d="M0-19L200-27V27L0 19Z" fill="url(#alloy)" stroke="#dbeaff" stroke-width="2"/>
+      <path d="M19 10L175 13V26L19 20Z" fill="#5671c4"/>
+      <rect x="46" y="-10" width="106" height="13" rx="6.5" fill="#4d6fd6"/>
+      <path d="M53-4H123" stroke="#152d72" stroke-width="3" stroke-linecap="round"/>
+      <path d="M33-21V19M163-25V25" stroke="#809be3" stroke-width="3"/>
+    </g>
+    <use href="#joint" transform="translate(1108 215) scale(1.12)"/>
+    <use href="#joint" x="1001" y="83"/>
+    <rect x="797" y="150" width="32" height="43" rx="6" fill="url(#alloy)"/>
+    <use href="#joint" transform="translate(813 143) scale(.78)"/>
+    <rect x="768" y="183" width="90" height="18" rx="5" fill="url(#cobalt)" stroke="#b8d3ff" stroke-width="2"/>
+    <path d="M772 201H789L780 221V248H766V217ZM837 201H854L860 217V248H846V221Z" fill="url(#alloy)" stroke="#dbeaff" stroke-width="1.5"/>
+    <path d="M781 229V249M845 229V249" stroke="#5076ff" stroke-width="5"/>
+    <g stroke="#86ffdf" stroke-width="2" stroke-linejoin="round">
+      <path d="M813 217L840 229L813 241L786 229Z" fill="#60f4d4"/>
+      <path d="M786 229L813 241V270L786 257Z" fill="#1cafa7"/>
+      <path d="M840 229L813 241V270L840 257Z" fill="#117681"/>
+    </g>
+    <ellipse cx="813" cy="285" rx="43" ry="5" fill="#6ffadd" opacity=".22"/>
+    <g font-family="Arial, Helvetica, sans-serif">
+      <g transform="translate(67 68) skewX(-24)">
+        <rect width="9" height="22" rx="2" fill="#6ffadd"/>
+        <rect x="14" width="9" height="22" rx="2" fill="#85b6ff"/>
+        <rect x="28" width="9" height="22" rx="2" fill="#6687ff"/>
+      </g>
+      <text x="119" y="86" fill="#bacdf5" font-weight="600" font-size="19" letter-spacing="4">MINGTI-ORG</text>
+      <text x="55" y="191" fill="#f5f9ff" font-size="92" letter-spacing="-4" font-weight="700">Body<tspan fill="#98bbff">Pipeline</tspan></text>
+      <text x="61" y="251" fill="#cadbf7" font-size="26" letter-spacing=".3">From teleoperation to LeRobot datasets</text>
+    </g>
+  </g>
+</svg>
