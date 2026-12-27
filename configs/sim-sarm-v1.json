@@ -1,0 +1,37 @@
+{
+  "id": "sim_sarm_v1",
+  "version": 1,
+  "control_mode": "simulation",
+  "robot_type": "sim",
+  "semantics_approved": true,
+  "clock_verified": true,
+  "platform_schema": "bodypipeline-sim-platform/1",
+  "feature_schema_id": "sim-sarm-joint-target-rgb-wrench-v1",
+  "action_semantic": "absolute_joint_servo_target",
+  "joint_names": [
+    "joint_1",
+    "joint_2",
+    "joint_3",
+    "joint_4",
+    "joint_5",
+    "joint_6",
+    "gripper_opening"
+  ],
+  "joint_units": ["rad", "rad", "rad", "rad", "rad", "rad", "normalized"],
+  "output_fps": 50,
+  "minimum_frames": 1,
+  "annotation_rig": "simulation",
+  "cameras": [
+    {
+      "id": "teleop_camera_spacecraft_overview",
+      "label": "Spacecraft Overview",
+      "mounting": "cubesat_bus; preset pose may differ"
+    },
+    {
+      "id": "teleop_camera_sarm_wrist_cam",
+      "label": "SARM Wrist Camera",
+      "mounting": "ee_base at the arm wrist"
+    }
+  ],
+  "notes": "已处理 LeRobot 交付 Profile：支持登记、预览与 Doctor 质检；不含原始采集转换、回放或执行后端。"
+}

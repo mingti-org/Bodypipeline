@@ -159,6 +159,68 @@ def test_instruction_apply_records_submitter(instruction_app, monkeypatch):
     assert "slurm_execution_id" not in queued
 
 
+def test_recycled_episode_rejects_instruction_writes(instruction_app):
+    runner = instruction_app.state.runner
+    client = TestClient(
+        instruction_app,
+        headers={"Authorization": "Bearer " + runner.settings.token},
+    )
+    head = client.get("/api/instructions/source").json()
+    head = client.put(
+        "/api/instructions/source/template",
+        json={
+            "revision": head["revision"],
+            "source_signature": head["source_signature"],
+            "template": instructions_template(),
+        },
+    ).json()
+    saved = client.put(
+        "/api/instructions/source/episodes/0",
+        json={
+            "revision": head["revision"],
+            "source_signature": head["source_signature"],
+            "selections": {
+                "object": "蓝色圆柱",
+                "target": "右侧盒子",
+            },
+        },
+    ).json()
+    review = instruction_app.state.instructions
+    key, path, _ = review.resolve("source")
+    runner.store.put(
+        "recycle",
+        key,
+        {
+            "id": key,
+            "dataset_path": str(path),
+            "entries": {"0": {"episode": 0}},
+            "revision": 1,
+        },
+    )
+    rejected_save = client.put(
+        "/api/instructions/source/episodes/0",
+        json={
+            "revision": saved["revision"],
+            "source_signature": saved["source_signature"],
+            "selections": {
+                "object": "蓝色圆柱",
+                "target": "右侧盒子",
+            },
+        },
+    )
+    assert rejected_save.status_code == 409
+    assert "回收站" in rejected_save.json()["detail"]
+    rejected_apply = client.post(
+        "/api/instructions/source/apply",
+        json={
+            "revision": saved["revision"],
+            "source_signature": saved["source_signature"],
+        },
+    )
+    assert rejected_apply.status_code == 409
+    assert "回收站" in rejected_apply.json()["detail"]
+
+
 def test_instruction_apply_fingerprint_is_per_submitter(
     instruction_app, monkeypatch
 ):

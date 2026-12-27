@@ -1093,11 +1093,40 @@ def test_presentation_patch_accepts_an_already_patched_source(tmp_path, monkeypa
         '  const className = "camera-stage camera-view";\n'
         "};\n"
     )
+    overview = source / "src/components/overview-panel.tsx"
+    overview.write_text(
+        "function FrameThumbnail() {\n"
+        "  useEffect(() => {\n"
+        "    const video = videoRef.current;\n"
+        "    if (!video || !inView) return;\n"
+        "\n"
+        "    const seek = () => {\n"
+        "      if (showLast) {\n"
+        "        video.currentTime =\n"
+        "          info.lastFrameTime ?? Math.max(0, video.duration - 0.05);\n"
+        "      } else {\n"
+        "        video.currentTime = info.firstFrameTime;\n"
+        "      }\n"
+        "    };\n"
+        "  }, [inView, showLast, info]);\n"
+        "}\n"
+    )
     destinations = {
         "manual-trim.tsx": "src/components/manual-trim.tsx",
         "data-recharts.tsx": "src/components/data-recharts.tsx",
         "theme-toggle.tsx": "src/components/theme-toggle.tsx",
+        "time-context.tsx": "src/context/time-context.tsx",
+        "playback-bar.tsx": "src/components/playback-bar.tsx",
+        "simple-videos-player.tsx": "src/components/simple-videos-player.tsx",
         "chart-model.ts": "src/utils/chart-model.ts",
+        "episode-data-model.ts": "src/utils/episode-data-model.ts",
+        "episode-navigation-guard.ts": "src/utils/episode-navigation-guard.ts",
+        "preview-session-model.ts": "src/utils/preview-session-model.ts",
+        "preview-session.ts": "src/utils/preview-session.ts",
+        "parquet-data-model.ts": "src/utils/parquet-data-model.ts",
+        "parquetUtils.ts": "src/utils/parquetUtils.ts",
+        "fzstd.mjs": "src/utils/fzstd.mjs",
+        "fzstd.d.mts": "src/utils/fzstd.d.mts",
         "viewer-ui.css": "src/app/viewer-ui.css",
         "side-nav.tsx": "src/components/side-nav.tsx",
         "episode-scores.tsx": "src/components/episode-scores.tsx",
@@ -1117,6 +1146,14 @@ def test_presentation_patch_accepts_an_already_patched_source(tmp_path, monkeypa
         (assets / name).write_text(name)
         (source / target).parent.mkdir(parents=True, exist_ok=True)
         (source / target).write_text("old")
+    # The fixture exercises the presentation patch against an already-patched
+    # player source; the destination installation above would otherwise replace
+    # it before the camera-order check runs.
+    videos.write_text(
+        "export const SimpleVideosPlayer = ({ videosInfo: sourceVideosInfo }) => {\n"
+        '  const className = "camera-stage camera-view";\n'
+        "};\n"
+    )
     versions = source / "src/utils/versionUtils.ts"
     versions.write_text(
         'import { authHeaders } from "./auth";\n'
@@ -1135,11 +1172,21 @@ def test_presentation_patch_accepts_an_already_patched_source(tmp_path, monkeypa
     from pipeline.server import viewer_ratings, viewer_manual_trim
     monkeypatch.setattr(viewer_ratings, "patch_ratings", lambda cache: None)
     monkeypatch.setattr(viewer_manual_trim, "patch_manual_trim", lambda cache: None)
+    from pipeline.server import viewer_data_loading, viewer_episode_shell
+
+    monkeypatch.setattr(
+        viewer_data_loading, "patch_data_loading", lambda cache: None
+    )
+    monkeypatch.setattr(
+        viewer_episode_shell, "patch_episode_shell", lambda cache: None
+    )
 
     bootstrap.patch_presentation(tmp_path)
 
     assert "viewer-tabbar" in episode.read_text()
-    assert "videosInfo: sourceVideosInfo" in videos.read_text()
+    assert videos.read_text() == "simple-videos-player.tsx"
+    assert "decode first-frame thumbnails" in overview.read_text()
+    assert "Math.min(0.001, maxTime)" in overview.read_text()
 
 
 def test_instruction_patch_removes_duplicate_navigation_import(tmp_path):

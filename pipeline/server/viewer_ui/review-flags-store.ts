@@ -9,19 +9,72 @@ export type CleanupState = {
     mapping: Record<string, number>;
   }[];
 };
-type Snapshot = {
+export type FilterCriteria = {
+  sourceFilter?: string;
+  histograms?: Record<string, { min: number; max: number }>;
+  cardMetrics?: Record<string, string>;
+  fingerprint?: {
+    clusterMode?: string;
+    maxZ?: number;
+    flaggedClusters?: number[];
+  };
+  frameDrop?: {
+    mode?: "camera" | "sensor" | "alignment" | "trajectory";
+    xMax?: number;
+    yMax?: number;
+  };
+};
+export type Snapshot = {
   version: 2;
   generation: number | null;
   flags: number[];
   notice: string;
+  criteria?: FilterCriteria;
   // Retain ambiguous records for recovery, but never display them on new IDs.
   unmapped?: { generation: number | null; flags: number[] };
+};
+export type RemoteFlagSnapshot = {
+  exists?: boolean;
+  version?: number;
+  generation?: number | null;
+  flags?: number[];
+  notice?: string;
+  criteria?: FilterCriteria;
+  unmapped?: { generation: number | null; flags: number[] } | null;
+  seeded?: boolean;
+  updated_at?: number;
 };
 type StorageIO = Pick<Storage, "getItem" | "setItem">;
 const unavailable =
   "浏览器存储不可用，待检查标记仅在本页保留；跨标签同步已暂停";
 
-/** One atomic record binds flags to their numbering generation. IO is injectable. */
+function normalizeCriteria(raw: unknown): FilterCriteria {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return {};
+  return raw as FilterCriteria;
+}
+
+function sameSnapshot(a: Snapshot, b: Snapshot): boolean {
+  if (a.generation !== b.generation || a.notice !== b.notice) return false;
+  if (a.flags.length !== b.flags.length) return false;
+  for (let i = 0; i < a.flags.length; i++) {
+    if (a.flags[i] !== b.flags[i]) return false;
+  }
+  if (JSON.stringify(a.criteria || {}) !== JSON.stringify(b.criteria || {})) {
+    return false;
+  }
+  const au = a.unmapped ?? null;
+  const bu = b.unmapped ?? null;
+  if (au === null && bu === null) return true;
+  if (au === null || bu === null) return false;
+  if (au.generation !== bu.generation || au.flags.length !== bu.flags.length)
+    return false;
+  for (let i = 0; i < au.flags.length; i++) {
+    if (au.flags[i] !== bu.flags[i]) return false;
+  }
+  return true;
+}
+
+/** One atomic record binds flags and filter criteria to their numbering generation. IO is injectable. */
 export class ReviewFlagStore {
   readonly key: string;
   private current: Snapshot = {
@@ -29,6 +82,7 @@ export class ReviewFlagStore {
     generation: null,
     flags: [],
     notice: "",
+    criteria: {},
   };
   private dirty = false;
   private ioError = "";
@@ -45,11 +99,29 @@ export class ReviewFlagStore {
   get flags() {
     return new Set(this.current.flags);
   }
+  get criteria(): FilterCriteria {
+    return normalizeCriteria(this.current.criteria);
+  }
   get persisted() {
     return !this.dirty;
   }
   get error() {
     return [this.current.notice, this.ioError].filter(Boolean).join("；");
+  }
+  snapshot(): Snapshot {
+    return {
+      ...this.current,
+      flags: [...this.current.flags],
+      criteria: normalizeCriteria(this.current.criteria),
+      ...(this.current.unmapped
+        ? {
+            unmapped: {
+              generation: this.current.unmapped.generation,
+              flags: [...this.current.unmapped.flags],
+            },
+          }
+        : {}),
+    };
   }
 
   private read(): Snapshot {
@@ -70,6 +142,7 @@ export class ReviewFlagStore {
         ...value,
         flags: [...readFlags(JSON.stringify(value.flags))],
         notice: typeof value.notice === "string" ? value.notice : "",
+        criteria: normalizeCriteria(value.criteria),
       };
     }
     return {
@@ -77,11 +150,11 @@ export class ReviewFlagStore {
       generation: null,
       flags: [...readFlags(this.storage.getItem(flagStorageKey(this.repoId)))],
       notice: "",
+      criteria: {},
     };
   }
 
   refresh() {
-    // A failed write must not be replaced by persisted (possibly stale) flags.
     if (this.dirty) return;
     try {
       const next = this.read();
@@ -99,12 +172,72 @@ export class ReviewFlagStore {
     this.notify();
   }
 
+  /** Adopt a newer server-persisted snapshot without clobbering dirty local edits or regressing generation. */
+  applyRemote(remote: RemoteFlagSnapshot): boolean {
+    if (this.dirty) return false;
+    const remoteGen =
+      remote.generation === null || remote.generation === undefined
+        ? null
+        : Number.isSafeInteger(remote.generation) && remote.generation >= 0
+          ? remote.generation
+          : null;
+    if (
+      this.current.generation !== null &&
+      remoteGen !== null &&
+      remoteGen < this.current.generation
+    ) {
+      return false;
+    }
+    const nextFlags = [
+      ...readFlags(
+        JSON.stringify(Array.isArray(remote.flags) ? remote.flags : []),
+      ),
+    ].sort((a, b) => a - b);
+    const nextCriteria =
+      remote.criteria !== undefined
+        ? normalizeCriteria(remote.criteria)
+        : normalizeCriteria(this.current.criteria);
+    const next: Snapshot = {
+      version: 2,
+      generation: remoteGen !== null ? remoteGen : this.current.generation,
+      flags: nextFlags,
+      notice: typeof remote.notice === "string" ? remote.notice : "",
+      criteria: nextCriteria,
+      ...(remote.unmapped && Array.isArray(remote.unmapped.flags)
+        ? {
+            unmapped: {
+              generation:
+                remote.unmapped.generation === null ||
+                (Number.isSafeInteger(remote.unmapped.generation) &&
+                  remote.unmapped.generation >= 0)
+                  ? remote.unmapped.generation
+                  : null,
+              flags: [
+                ...readFlags(JSON.stringify(remote.unmapped.flags)),
+              ].sort((a, b) => a - b),
+            },
+          }
+        : {}),
+    };
+    const changed = !sameSnapshot(this.current, next);
+    this.current = next;
+    try {
+      const raw = JSON.stringify(next);
+      this.storage.setItem(this.key, raw);
+      this.observed = raw;
+      this.ioError = "";
+    } catch {
+      // Best-effort local cache mirror; server remains authoritative.
+    }
+    if (changed) this.notify();
+    return changed;
+  }
+
   private persist(next: Snapshot) {
     const wasDirty = this.dirty;
     this.current = next;
     this.dirty = true;
     try {
-      // While degraded, do not overwrite another tab's newer persisted work.
       const remote = this.storage.getItem(this.key);
       if (wasDirty && this.observed !== undefined && remote !== this.observed) {
         this.ioError =
@@ -130,8 +263,19 @@ export class ReviewFlagStore {
     this.refresh();
     this.persist({
       ...this.current,
-      flags: [...transform(this.flags)],
-      ...(clearNotice ? { notice: "", unmapped: undefined } : {}),
+      flags: [...transform(this.flags)].sort((a, b) => a - b),
+      ...(clearNotice ? { notice: "", unmapped: undefined, criteria: {} } : {}),
+    });
+  }
+
+  updateCriteria(updater: (previous: FilterCriteria) => FilterCriteria) {
+    this.refresh();
+    const prev = normalizeCriteria(this.current.criteria);
+    const nextCriteria = normalizeCriteria(updater(prev));
+    if (JSON.stringify(prev) === JSON.stringify(nextCriteria)) return;
+    this.persist({
+      ...this.current,
+      criteria: nextCriteria,
     });
   }
 
@@ -148,6 +292,7 @@ export class ReviewFlagStore {
     const previous = this.current;
     if (previous.generation !== null && target < previous.generation)
       return false;
+    if (previous.generation === target && !this.dirty) return true;
     let generation = previous.generation;
     let flags = this.flags;
     if (generation === null && (target === 0 || !flags.size))
@@ -180,7 +325,11 @@ export class ReviewFlagStore {
           "数据已重编号，但待检查标记的映射历史不完整；原记录已保留，请重新核查并标记",
       });
     } else {
-      this.persist({ ...previous, generation: target, flags: [...flags] });
+      this.persist({
+        ...previous,
+        generation: target,
+        flags: [...flags].sort((a, b) => a - b),
+      });
     }
     return true;
   }

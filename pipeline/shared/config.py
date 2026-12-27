@@ -15,6 +15,27 @@ from .runtime import RobotRuntime
 PRICE_TIER_KEYS = ("input", "cached_input", "output")
 
 
+def _path_within(path: Path, parent: Path) -> bool:
+    return path == parent or path.is_relative_to(parent)
+
+
+def _paths_overlap(left: Path, right: Path) -> bool:
+    return _path_within(left, right) or _path_within(right, left)
+
+
+def _normalized_database_url(value: str) -> str:
+    text = str(value or "").strip()
+    if text.startswith("postgres://"):
+        return "postgresql://" + text[len("postgres://") :]
+    if text.startswith("postgresql+psycopg://"):
+        return "postgresql://" + text[len("postgresql+psycopg://") :]
+    return text
+
+
+def _same_database_url(left: str, right: str) -> bool:
+    return _normalized_database_url(left) == _normalized_database_url(right)
+
+
 def _price_rate(model, value):
     if isinstance(value, bool) or not isinstance(value, (int, float)):
         raise ValueError(f"argus_prices[{model!r}] 的单价必须是数值")
@@ -88,6 +109,10 @@ def validate_argus_prices(prices) -> dict:
 @dataclass
 class Settings:
     role: str = "client"
+    # Server process capabilities.  ``verify`` is strictly read-only and
+    # refuses every mutating path before dependencies are assembled.
+    runtime_role: str = "all"
+    verify_browser: bool = False
     mode: str = "mock"
     root: Path = field(default_factory=lambda: Path(".runtime/client").resolve())
     data_root: Path | None = None
@@ -124,6 +149,7 @@ class Settings:
     auto_process: bool = False
     poll_seconds: float = 2.0
     max_concurrent_jobs: int = 4
+    graceful_shutdown_seconds: int = 10
     cookie_secure: bool = False
     # Exact browser origins accepted when TLS terminates at an upstream proxy.
     # The request origin still works without configuration for direct access.
@@ -131,12 +157,18 @@ class Settings:
     # Deployment setting: when the Server is only reachable on a trusted
     # network such as Tailscale, the browser login can be disabled entirely.
     trusted_network: bool = False
+    trusted_network_service_identity: bool = False
     viewer_origin: str = "http://127.0.0.1:8082"
+    # legacy: separate Visualizer process/proxy; builtin: prebuilt static
+    # bundle served by this Server without any child process; disabled: off.
+    viewer_mode: str = "legacy"
     viewer_gateway: dict = field(default_factory=dict)
     viewer_execution_identity: dict = field(default_factory=dict)
     viewer_ui_port: int = 3100
     viewer_data_port: int = 8765
     viewer_ttl: int = 1800
+    viewer_stream_limit: int = 8
+    viewer_stream_buffer: int = 256 * 1024
     viewer_bun: str = ""
     argus_src: str = ""
     argus_python: str = ""
@@ -188,13 +220,48 @@ class Settings:
     replay: dict = field(default_factory=dict)
     capture: dict = field(default_factory=dict)
     background_transfer: dict = field(default_factory=dict)
+    # Read-only PostgreSQL rollout. Empty/off preserves the legacy path.
+    database_url: str = field(default="", repr=False)
+    database_mode: str = "off"
+    database_pool_size: int = 5
+    database_max_overflow: int = 5
+    database_connect_timeout: int = 5
+    database_statement_timeout_ms: int = 15000
+    database_sync_seconds: float = 30.0
+    database_sync_time_budget_seconds: float = 5.0
+    database_availability_seconds: float = 30.0
+    database_availability_batch_size: int = 500
+    # ``json`` keeps the legacy authoritative file store. ``postgres`` is the
+    # P5 cutover: every business read/write uses PostgreSQL and the JSON state
+    # directory is only used for file-lock journals and migration tooling.
+    state_backend: str = "json"
+    # Optional deployment guardrails for isolated development/staging roots.
+    # When set, every writable runtime path must resolve below this directory
+    # and must not overlap any forbidden (for example production) root.
+    isolation_root: Path | None = None
+    forbidden_roots: list[Path] = field(default_factory=list)
 
     def __post_init__(self):
+        if self.runtime_role not in {"all", "verify", "api", "scheduler", "worker"}:
+            raise ValueError(
+                "runtime_role 必须是 all、verify、api、scheduler 或 worker"
+            )
+        if self.isolation_root is not None:
+            self.isolation_root = Path(self.isolation_root).expanduser().resolve()
+        self.forbidden_roots = [
+            Path(value).expanduser().resolve() for value in self.forbidden_roots
+        ]
+        self._validate_isolation_configuration()
         if (
             type(self.max_concurrent_jobs) is not int
             or not 1 <= self.max_concurrent_jobs <= 16
         ):
             raise ValueError("max_concurrent_jobs 必须是 1–16 之间的整数")
+        if (
+            type(self.graceful_shutdown_seconds) is not int
+            or not 1 <= self.graceful_shutdown_seconds <= 120
+        ):
+            raise ValueError("graceful_shutdown_seconds 必须是 1–120 之间的整数")
         from .delivery_config import validate_delivery_config
 
         validate_delivery_config(self)
@@ -235,9 +302,16 @@ class Settings:
             raise ValueError("conversion_prepare_in_allocation 必须是布尔值")
         if type(self.trusted_network) is not bool:
             raise ValueError("trusted_network 必须是布尔值")
+        if type(self.trusted_network_service_identity) is not bool:
+            raise ValueError("trusted_network_service_identity 必须是布尔值")
+        if self.trusted_network_service_identity and not self.trusted_network:
+            raise ValueError(
+                "trusted_network_service_identity 需要启用 trusted_network"
+            )
         self._validate_allowed_origins()
         self._validate_viewer_gateway_configuration()
         self._validate_viewer_execution_identity_configuration()
+        self._validate_database_configuration()
         from .execution_budget import ExecutionBudget, episode_worker_limit
 
         ExecutionBudget.resolve(self.slurm)
@@ -245,6 +319,93 @@ class Settings:
         self._validate_user_sessions_configuration()
         self._validate_flora_configuration()
 
+    @property
+    def read_only(self) -> bool:
+        return self.runtime_role == "verify"
+
+    @property
+    def runs_background_workers(self) -> bool:
+        return self.runtime_role in {"all", "scheduler", "worker"}
+
+    @property
+    def serves_api(self) -> bool:
+        return self.runtime_role in {"all", "verify", "api", "scheduler"}
+
+    def _validate_isolation_configuration(self):
+        if type(self.verify_browser) is not bool:
+            raise ValueError("verify_browser 必须是布尔值")
+        if self.verify_browser and not (
+            self.role == "server"
+            and self.read_only
+            and self.state_backend == self.database_mode == "postgres"
+            and self.viewer_mode == "builtin"
+            and not self.trusted_network
+            and isinstance(self.user_sessions, dict)
+            and self.user_sessions.get("enabled") is True
+        ):
+            raise ValueError("verify_browser 仅允许开启用户登录的 PostgreSQL 只读内置预览服务")
+        if not isinstance(self.runtime_role, str):
+            raise ValueError("runtime_role 必须是字符串")
+        if not isinstance(self.forbidden_roots, list):
+            raise ValueError("forbidden_roots 必须是路径列表")
+        if self.isolation_root is not None and not isinstance(
+            self.isolation_root, Path
+        ):
+            raise ValueError("isolation_root 必须是路径")
+        if self.runtime_role == "verify":
+            slurm = self.slurm or {}
+            if isinstance(slurm, dict) and slurm.get("enabled"):
+                raise ValueError("verify 只读角色禁止启用真实 Slurm")
+            if self.auto_process:
+                raise ValueError("verify 只读角色禁止启用自动转换")
+        if self.isolation_root is None:
+            return
+        isolation = self.isolation_root
+        if not isolation.is_absolute():
+            raise ValueError("isolation_root 必须是绝对路径")
+        runtime_paths = {
+            "root": Path(self.root),
+            "data_root": Path(self.data_root) if self.data_root is not None else None,
+        }
+        for index, path in enumerate(self.import_roots):
+            runtime_paths[f"import_roots[{index}]"] = Path(path)
+        for index, source in enumerate(self.delivery_sources or []):
+            if isinstance(source, dict) and source.get("root"):
+                runtime_paths[f"delivery_sources[{index}].root"] = Path(
+                    source["root"]
+                )
+        if isinstance(self.user_sessions, dict) and self.user_sessions.get(
+            "control_dir"
+        ):
+            runtime_paths["user_sessions.control_dir"] = Path(
+                self.user_sessions["control_dir"]
+            )
+        resolved_isolated = []
+        for label, value in runtime_paths.items():
+            if value is None:
+                continue
+            resolved = value.expanduser().resolve()
+            if not _path_within(resolved, isolation):
+                raise ValueError(
+                    f"{label} 解析后必须位于 isolation_root 内，拒绝指向隔离目录之外：{resolved}"
+                )
+            for forbidden in self.forbidden_roots:
+                if _paths_overlap(resolved, forbidden):
+                    raise ValueError(
+                        f"{label} 与禁止路径重叠，拒绝启动：{resolved} <-> {forbidden}"
+                    )
+            resolved_isolated.append((label, resolved))
+        # Runtime shapes must not be parent/child aliases of each other; shared
+        # data roots and import roots may legitimately contain datasets, but the
+        # state root itself may not overlap the data root.
+        root_resolved = Path(self.root).expanduser().resolve()
+        for label, resolved in resolved_isolated:
+            if label == "root":
+                continue
+            if label == "data_root" and _paths_overlap(root_resolved, resolved):
+                raise ValueError(
+                    "root 与 data_root 不得相同或互为父子目录；请拆分状态与数据根"
+                )
     def _validate_allowed_origins(self):
         if not isinstance(self.allowed_origins, list):
             raise ValueError("allowed_origins 必须是 origin 字符串列表")
@@ -271,6 +432,12 @@ class Settings:
         self.allowed_origins = normalized
 
     def _validate_viewer_gateway_configuration(self):
+        if not isinstance(self.viewer_mode, str) or self.viewer_mode not in {
+            "legacy",
+            "builtin",
+            "disabled",
+        }:
+            raise ValueError("viewer_mode 必须是 legacy、builtin 或 disabled")
         if not isinstance(self.viewer_gateway, dict):
             raise ValueError("viewer_gateway 必须是对象")
         unknown = set(self.viewer_gateway) - {"embedded"}
@@ -283,6 +450,65 @@ class Settings:
             and type(self.viewer_gateway["embedded"]) is not bool
         ):
             raise ValueError("viewer_gateway.embedded 必须为布尔值")
+        if self.viewer_mode in {"builtin", "disabled"} and self.viewer_gateway.get(
+            "embedded"
+        ):
+            raise ValueError(
+                f"viewer_mode={self.viewer_mode} 与 viewer_gateway.embedded=true 冲突"
+            )
+        if (
+            type(self.viewer_stream_limit) is not int
+            or not 1 <= self.viewer_stream_limit <= 128
+        ):
+            raise ValueError("viewer_stream_limit 应在 1 到 128 之间")
+        if (
+            type(self.viewer_stream_buffer) is not int
+            or not 64 * 1024 <= self.viewer_stream_buffer <= 4 * 1024**2
+        ):
+            raise ValueError("viewer_stream_buffer 应在 64 KiB 到 4 MiB 之间")
+
+    def _validate_database_configuration(self):
+        if self.database_mode not in {"off", "shadow", "postgres"}:
+            raise ValueError("database_mode 必须是 off、shadow 或 postgres")
+        if self.state_backend not in {"json", "postgres"}:
+            raise ValueError("state_backend 必须是 json 或 postgres")
+        if not isinstance(self.database_url, str):
+            raise ValueError("database_url 必须是字符串")
+        if self.database_mode != "off" and not self.database_url.strip():
+            raise ValueError("启用 database_mode 时必须设置 database_url")
+        if self.state_backend == "postgres" and self.database_mode != "postgres":
+            raise ValueError("state_backend=postgres 时必须设置 database_mode=postgres")
+        for key, low, high in (
+            ("database_pool_size", 1, 64),
+            ("database_max_overflow", 0, 64),
+            ("database_connect_timeout", 1, 120),
+            ("database_statement_timeout_ms", 100, 600000),
+            ("database_availability_batch_size", 1, 10000),
+        ):
+            value = getattr(self, key)
+            if type(value) is not int or not low <= value <= high:
+                raise ValueError(f"{key} 应在 {low} 到 {high} 之间")
+        for key, low, high in (
+            ("database_sync_seconds", 0.2, 3600),
+            ("database_sync_time_budget_seconds", 0.1, 60),
+            ("database_availability_seconds", 1, 86400),
+        ):
+            value = getattr(self, key)
+            if (
+                type(value) not in (int, float)
+                or not math.isfinite(value)
+                or not low <= value <= high
+            ):
+                raise ValueError(f"{key} 应在 {low} 到 {high} 之间")
+
+    def database_dsn(self) -> str:
+        if not self.database_url:
+            return ""
+        if self.database_url.startswith("postgres://"):
+            return "postgresql+psycopg://" + self.database_url[len("postgres://") :]
+        if self.database_url.startswith("postgresql://"):
+            return "postgresql+psycopg://" + self.database_url[len("postgresql://") :]
+        return self.database_url
 
     def _validate_viewer_execution_identity_configuration(self):
         if not isinstance(self.viewer_execution_identity, dict):
@@ -317,6 +543,41 @@ class Settings:
             ("bridge_token", "PIPELINE_BRIDGE_TOKEN"),
         ]:
             raw[key] = os.environ.get(env, raw.get(key, ""))
+        configured_database_url = raw.get("database_url", "")
+        environment_database_url = os.environ.get("PIPELINE_DATABASE_URL")
+        if (
+            configured_database_url
+            and environment_database_url
+            and not _same_database_url(
+                configured_database_url, environment_database_url
+            )
+        ):
+            raise ValueError(
+                "PIPELINE_DATABASE_URL 与配置文件 database_url 冲突，已拒绝启动"
+            )
+        raw["database_url"] = environment_database_url or configured_database_url
+        configured_mode = raw.get("database_mode", "off")
+        environment_mode = os.environ.get("PIPELINE_DATABASE_MODE")
+        if environment_mode and environment_mode != configured_mode:
+            raise ValueError(
+                "PIPELINE_DATABASE_MODE 与配置文件 database_mode 冲突，已拒绝启动"
+            )
+        raw["database_mode"] = environment_mode or configured_mode
+        configured_backend = raw.get("state_backend", "json")
+        environment_backend = os.environ.get("PIPELINE_STATE_BACKEND")
+        if environment_backend and environment_backend != configured_backend:
+            raise ValueError(
+                "PIPELINE_STATE_BACKEND 与配置文件 state_backend 冲突，已拒绝启动"
+            )
+        raw["state_backend"] = environment_backend or configured_backend
+        environment_role = os.environ.get("PIPELINE_RUNTIME_ROLE")
+        if environment_role:
+            raw["runtime_role"] = environment_role
+        if raw.get("isolation_root"):
+            raw["isolation_root"] = Path(raw["isolation_root"])
+            raw["forbidden_roots"] = [
+                Path(value) for value in raw.get("forbidden_roots", [])
+            ]
         raw["trusted_network"] = _env_boolean(
             "PIPELINE_TRUSTED_NETWORK", raw.get("trusted_network", False)
         )
@@ -690,8 +951,11 @@ class Settings:
         if not isinstance(data, dict):
             raise ValueError("机器人 Profile 必须是 JSON 对象")
         copied = json.loads(json.dumps(data))
-        if copied.get("control_mode") != "teleoperation":
-            raise ValueError("此版本仅支持主从臂遥操作")
+        control_mode = copied.get("control_mode")
+        if control_mode not in {"teleoperation", "simulation"}:
+            raise ValueError(
+                "Profile control_mode 必须是 teleoperation 或 simulation"
+            )
         return copied
 
     def default_runtime(self) -> RobotRuntime:

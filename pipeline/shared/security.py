@@ -154,6 +154,8 @@ def install_security(
     user_sessions=None,
 ):
     cookie_name = f"pipeline_{settings.role}"
+    if getattr(settings, "verify_browser", False):
+        cookie_name += "_verify"
     login_password = settings.login_password or settings.token
     identity_mode = bool(
         settings.role == "server"
@@ -240,6 +242,16 @@ def install_security(
         # who can reach this service, so the browser login is skipped.  Machine
         # credentials for the device upload endpoints are still enforced.
         trusted = trusted_network_enabled(settings)
+        if (
+            settings.role == "server"
+            and trusted
+            and getattr(settings, "trusted_network_service_identity", False)
+        ):
+            request.state.principal = Principal(
+                username="trusted-network-service",
+                auth_method="trusted-network",
+                is_admin=True,
+            )
         if settings.role == "viewer":
             # The Visualizer gateway has no per-dataset authorisation of its own,
             # so it shares the Server's admin token. Browsers get a login form;
@@ -293,6 +305,8 @@ def install_security(
             in (
                 "/",
                 "/healthz",
+                "/readyz",
+                "/metrics",
                 "/api/login",
                 "/api/auth-options",
                 "/assets/app.js",
@@ -342,7 +356,8 @@ def install_security(
             response = await call_next(request)
         response.headers["X-Content-Type-Options"] = "nosniff"
         response.headers["Referrer-Policy"] = "no-referrer"
-        response.headers["Cache-Control"] = "no-store"
+        if "cache-control" not in response.headers:
+            response.headers["Cache-Control"] = "no-store"
         viewer_gateway = getattr(settings, "viewer_gateway", {})
         embedded_viewer_page = (
             settings.role == "server"
@@ -350,7 +365,36 @@ def install_security(
             and viewer_gateway.get("embedded") is True
             and p.startswith("/bp/")
         )
-        if settings.role != "viewer" and not embedded_viewer_page:
+        builtin_viewer = (
+            settings.role == "server"
+            and getattr(settings, "viewer_mode", "legacy") == "builtin"
+        )
+        builtin_viewer_page = builtin_viewer and p.startswith("/bp/")
+        if builtin_viewer_page:
+            if p.endswith("/trash"):
+                response.headers["Content-Security-Policy"] = (
+                    "default-src 'self'; img-src 'self' blob: data:; "
+                    "script-src 'self' 'unsafe-inline'; "
+                    "style-src 'self' 'unsafe-inline'; connect-src 'self'; "
+                    "frame-ancestors 'none'"
+                )
+            else:
+                response.headers["Content-Security-Policy"] = (
+                    "default-src 'self'; img-src 'self' blob: data:; "
+                    "media-src 'self' blob:; font-src 'self' data:; "
+                    "script-src 'self'; style-src 'self' 'unsafe-inline'; "
+                    "connect-src 'self'; frame-src 'self'; "
+                    "worker-src 'self' blob:; frame-ancestors 'none'"
+                )
+        elif builtin_viewer and p.startswith("/_data/doctor") and (
+            response.headers.get("content-type", "").startswith("text/html")
+        ):
+            response.headers["Content-Security-Policy"] = (
+                "default-src 'self'; img-src 'self' blob: data:; "
+                "script-src 'self' 'unsafe-inline'; "
+                "style-src 'self' 'unsafe-inline'; frame-ancestors 'self'"
+            )
+        elif settings.role != "viewer" and not embedded_viewer_page:
             if p == "/capture-visualizer/" or (
                 p == "/" and getattr(app.state, "native_client_page", False)
             ):

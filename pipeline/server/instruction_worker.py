@@ -7,6 +7,7 @@ import shutil
 import subprocess
 import threading
 import uuid
+from contextlib import nullcontext
 from pathlib import Path
 from typing import TYPE_CHECKING
 
@@ -175,10 +176,10 @@ class InstructionApplyRunner:
 
     def _active_job_blocker(self, path: Path, apply_id: str | None = None):
         target = path.resolve()
-        for job in self.store.all("job"):
+        for job in self.store.query_records(
+            "job", states={"QUEUED", "RUNNING"}
+        ):
             if apply_id and job.get("id") == apply_id:
-                continue
-            if job.get("state") not in {"QUEUED", "RUNNING"}:
                 continue
             for raw in (job.get("dataset_path"), job.get("source_path")):
                 if not raw:
@@ -219,12 +220,11 @@ class InstructionApplyRunner:
                     "submitted_by": metadata["submitted_as"],
                 }
             )
-            for row in self.store.all("instruction_apply"):
-                if row.get("dataset_key") != key or row.get("state") not in {
-                    "QUEUED",
-                    "RUNNING",
-                }:
-                    continue
+            for row in self.store.query_records(
+                "instruction_apply",
+                equals={"dataset_key": key},
+                states={"QUEUED", "RUNNING"},
+            ):
                 if (
                     row.get("source_signature") == snapshot["signature"]
                     and row.get("episode_indices") == episode_scope
@@ -298,15 +298,20 @@ class InstructionApplyRunner:
         return self._public(row)
 
     def recover(self):
-        for row in self.store.all("instruction_apply"):
+        claim_mode = hasattr(self.store, "claim_work")
+        for row in self.store.query_records(
+            "instruction_apply", states={"CONVERTED", "QUEUED", "RUNNING"}
+        ):
             if row.get("state") == "CONVERTED":
                 self._remove_receipt(row)
+                continue
+            if claim_mode and row.get("state") in {"QUEUED", "RUNNING"}:
                 continue
             personal = bool(row.get("slurm_execution_id")) or (
                 row.get("submission_auth") == "h800-ssh"
             )
             if personal:
-                if row.get("state") == "RUNNING":
+                if row.get("state") == "RUNNING" and not claim_mode:
                     row.update(
                         state="QUEUED",
                         stage="恢复中断任务",
@@ -336,7 +341,7 @@ class InstructionApplyRunner:
                         "instruction_apply", row["id"], row
                     )
                     continue
-            if row.get("state") == "RUNNING":
+            if row.get("state") == "RUNNING" and not claim_mode:
                 row.update(
                     state="QUEUED",
                     stage="恢复中断任务",
@@ -345,37 +350,54 @@ class InstructionApplyRunner:
                 self.store.put("instruction_apply", row["id"], row)
 
     def tick(self):
-        queued = [
-            row
-            for row in self.store.all("instruction_apply")
-            if row.get("state") == "QUEUED"
-        ]
-        if not queued:
-            return False
-        row = queued[-1]
+        attempt_id = None
+        if hasattr(self.store, "claim_work"):
+            claimed = self.store.claim_work(
+                "instruction_apply", running_updates={"started_at": now()}
+            )
+            if claimed is None:
+                return False
+            row, attempt_id = claimed
+        else:
+            queued = self.store.query_records(
+                "instruction_apply", states={"QUEUED"}
+            )
+            if not queued:
+                return False
+            row = queued[-1]
+        attempt_scope = (
+            self.store.bind_attempt(attempt_id)
+            if attempt_id and hasattr(self.store, "bind_attempt")
+            else nullcontext()
+        )
         try:
-            with self.runner.bind_record_session(row):
-                self.run(row)
-        except DomainError as exc:
-            if exc.code == 401:
-                row.update(
-                    state="INTERRUPTED",
-                    stage="等待提交人重新登录",
-                    progress="执行会话已失效，尚未继续恢复或写入",
-                    error=(
-                        "H800 登录会话已失效；请重新登录后重新提交。"
-                        "重新提交会先执行事务恢复，再开始新的写入。"
-                    ),
-                )
-            else:
-                row.update(
-                    state="FAILED",
-                    stage="应用失败",
-                    progress="任务未继续执行；数据集保持当前已提交状态",
-                    error=exc.message,
-                )
-            row["finished_at"] = now()
-            self.store.put("instruction_apply", row["id"], row)
+            with attempt_scope:
+                try:
+                    with self.runner.bind_record_session(row):
+                        self.run(row)
+                except DomainError as exc:
+                    if exc.code == 401:
+                        row.update(
+                            state="INTERRUPTED",
+                            stage="等待提交人重新登录",
+                            progress="执行会话已失效，尚未继续恢复或写入",
+                            error=(
+                                "H800 登录会话已失效；请重新登录后重新提交。"
+                                "重新提交会先执行事务恢复，再开始新的写入。"
+                            ),
+                        )
+                    else:
+                        row.update(
+                            state="FAILED",
+                            stage="应用失败",
+                            progress="任务未继续执行；数据集保持当前已提交状态",
+                            error=exc.message,
+                        )
+                    row["finished_at"] = now()
+                    self.store.put("instruction_apply", row["id"], row)
+        finally:
+            if attempt_id and hasattr(self.store, "finish_attempt"):
+                self.store.finish_attempt(attempt_id)
         return True
 
     def _worker(self, *args):

@@ -110,6 +110,61 @@ def test_all_invalid_fails_without_empty_dataset(settings_factory):
     assert not (Path(result["work_path"]) / "dataset").exists()
 
 
+def test_episode_diagnostics_flush_in_bounded_batches(
+    settings_factory, monkeypatch
+):
+    _, ingest, runner, ids = batch(settings_factory, bad=(), count=20)
+    job = enqueue(runner, ingest, ids)
+    flushed = []
+    original_save = runner.save
+
+    def save(job, **updates):
+        if "episode_diagnostics" in updates:
+            flushed.append(len(updates["episode_diagnostics"]))
+        return original_save(job, **updates)
+
+    monkeypatch.setattr(runner, "save", save)
+    runner.tick()
+    result = ingest.store.get("job", job["id"])
+    assert result["selection_report"]["accepted_count"] == 20
+    assert len(result["episode_diagnostics"]) == 20
+    assert flushed == [16, 20]
+
+
+def test_episode_diagnostics_flush_before_cancel_is_persisted(
+    settings_factory, monkeypatch
+):
+    _, ingest, runner, ids = batch(settings_factory, bad=(), count=3)
+    job = enqueue(runner, ingest, ids)
+    from pipeline.server import jobs as jobs_module
+    from pipeline.server.episode_prepare import prepare_episode
+
+    calls = {"count": 0}
+
+    def interrupting(*args, **kwargs):
+        calls["count"] += 1
+        if calls["count"] == 2:
+            raise InterruptedError("stop")
+        return prepare_episode(*args, **kwargs)
+
+    monkeypatch.setattr(jobs_module, "prepare_episode", interrupting)
+    cancelled_flushes = []
+    original_save = runner.save
+
+    def save_again(job, **updates):
+        if "episode_diagnostics" in updates:
+            cancelled_flushes.append(len(updates["episode_diagnostics"]))
+        return original_save(job, **updates)
+
+    monkeypatch.setattr(runner, "save", save_again)
+    runner.run(job)
+    final = ingest.store.get("job", job["id"])
+    assert final["state"] == "INTERRUPTED"
+    assert cancelled_flushes == [1]
+    assert len(final["episode_diagnostics"]) == 1
+    assert final["episode_diagnostics"][0]["passed"] is True
+
+
 def test_skip_all_valid_preserves_every_source(settings_factory):
     _, ingest, runner, ids = batch(settings_factory, bad=(), count=2)
     job = enqueue(runner, ingest, ids)
@@ -290,6 +345,50 @@ def test_skip_is_generic_for_directory_provider_with_six_joints(
     sources = json.loads((aligned.parent / "lineage.json").read_text())["sources"]
     assert [s["episode_index"] for s in sources] == list(range(11))
     assert [s["upload_id"] for s in sources] == ids[1:]
+
+
+def test_provider_without_conversion_capability_keeps_the_legacy_path(
+    settings_factory,
+):
+    settings = settings_factory(
+        "server",
+        profiles={
+            "other": {
+                "profile": robot_profile(),
+                "provider": "test_robot_b",
+                "raw_formats": ["robot_b_v1"],
+            }
+        },
+        default_profile="other",
+    )
+    ingest = IngestService(settings)
+    runner = JobRunner(settings, ingest)
+    runtime = runner.catalog.get("other")
+    provider = runner.catalog.provider(runtime)
+    assert not hasattr(provider, "conversion_signal_spec")
+    assert not hasattr(provider, "prepare_for_conversion")
+    assert (
+        runner._pretrim_execution(
+            provider,
+            runtime.profile,
+            {},
+            "v3.0",
+            trim_idle_frames=True,
+            trim_static_intervals=False,
+        )
+        is None
+    )
+    assert (
+        runner._pretrim_execution(
+            provider,
+            runtime.profile,
+            {},
+            "v3.0",
+            trim_idle_frames=False,
+            trim_static_intervals=True,
+        )
+        is None
+    )
 
 
 @pytest.mark.parametrize(

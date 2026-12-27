@@ -29,6 +29,12 @@ Modes:
     episode's real length and the remaining frames are joined back together.
     The source dataset is never modified.
 
+``verify-pretrimmed``
+    Read-only validation of a dataset that was already trimmed before its
+    first video encode. It reuses the ``trim`` post-write checks and validates
+    row counts, contiguous indices, timestamps, data/video shard boundaries,
+    statistics and actual decoded camera frame counts without rewriting files.
+
 Both detection modes and ``trim`` use the same detection modules so a preview,
 a standalone trim and an in-conversion trim cannot disagree.
 """
@@ -205,7 +211,13 @@ def _feature_stats(table, feature: str) -> dict:
         "std": data.std(axis=0).tolist(),
         "count": [int(data.shape[0])] * data.shape[1],
     }
-    for quantile, key in ((1, "q01"), (10, "q10"), (50, "q50"), (90, "q90"), (99, "q99")):
+    for quantile, key in (
+        (1, "q01"),
+        (10, "q10"),
+        (50, "q50"),
+        (90, "q90"),
+        (99, "q99"),
+    ):
         stats[key] = np.percentile(data, quantile, axis=0).tolist()
     return stats
 
@@ -261,13 +273,15 @@ def _original_rows(source, version: str) -> dict[int, dict]:
     return rows
 
 
-def _trim_video(source_video: Path, output: Path, ranges, fps: float, threads: int | None = None) -> None:
+def _trim_video(
+    source_video: Path, output: Path, ranges, fps: float, threads: int | None = None
+) -> None:
     from fractions import Fraction
 
     from pipeline.server.recycle_worker import _trim_video as trim
 
     # ``av.add_stream(rate=...)`` needs an int/Fraction, not a float.
-    trim(
+    return trim(
         source_video,
         output,
         ranges,
@@ -276,7 +290,7 @@ def _trim_video(source_video: Path, output: Path, ranges, fps: float, threads: i
     )
 
 
-def _trim_video_task(task: tuple) -> None:
+def _trim_video_task(task: tuple) -> dict:
     """Cut one independent (source video -> output video) pair.
 
     Runs in a worker process so files belonging to different cameras and source
@@ -287,7 +301,7 @@ def _trim_video_task(task: tuple) -> None:
     source, output, ranges, fps, threads = task
     output = Path(output)
     output.parent.mkdir(parents=True, exist_ok=True)
-    _trim_video(Path(source), output, ranges, fps, threads=threads)
+    return _trim_video(Path(source), output, ranges, fps, threads=threads)
 
 
 def _available_cpus() -> int:
@@ -335,26 +349,9 @@ def _plan_ranges(item: dict, length: int) -> list[tuple[int, int]]:
     ``keep_stop``) or several ranges (``keep_ranges``). Adjacent ranges are
     merged so the written data never contains a zero-frame gap.
     """
+    from pipeline.server.conversion_trim import normalize_ranges
 
-    if item.get("status") == "removed":
-        return []
-    raw = item.get("keep_ranges")
-    if raw is None:
-        raw = [[item.get("keep_start", 0), item.get("keep_stop", length)]]
-    ranges: list[tuple[int, int]] = []
-    for value in raw:
-        if not isinstance(value, (list, tuple)) or len(value) != 2:
-            raise ValueError("保留区间必须是 [start, stop] 数组")
-        start, stop = int(value[0]), int(value[1])
-        if not 0 <= start < stop <= length:
-            raise ValueError("保留区间超出 Episode 帧范围")
-        if ranges and start < ranges[-1][1]:
-            raise ValueError("保留区间重叠或未排序")
-        if ranges and start == ranges[-1][1]:
-            ranges[-1] = (ranges[-1][0], stop)
-        else:
-            ranges.append((start, stop))
-    return ranges
+    return normalize_ranges(item, length)
 
 
 def trim(spec: dict) -> dict:
@@ -416,9 +413,7 @@ def trim(spec: dict) -> dict:
         new_id = output["new_id"]
         ranges = output["ranges"]
         episode_table = source.read_episode(episode)
-        pieces = [
-            episode_table.slice(start, stop - start) for start, stop in ranges
-        ]
+        pieces = [episode_table.slice(start, stop - start) for start, stop in ranges]
         table = pieces[0] if len(pieces) == 1 else pa.concat_tables(pieces)
         length = table.num_rows
         for name, values in {
@@ -525,6 +520,7 @@ def trim(spec: dict) -> dict:
                                 episode_chunk=new_id // chunks_size,
                             ),
                             "ranges": item["ranges"],
+                            "camera": camera,
                         }
                     )
                 continue
@@ -563,13 +559,43 @@ def trim(spec: dict) -> dict:
         for job in video_jobs
     ]
     if workers <= 1:
-        for task in tasks:
-            _trim_video_task(task)
+        executions = [_trim_video_task(task) for task in tasks]
     else:
         # ``map`` keeps submission order and re-raises the first worker failure.
         with ProcessPoolExecutor(max_workers=workers) as pool:
-            for _ in pool.map(_trim_video_task, tasks, chunksize=1):
-                pass
+            executions = list(pool.map(_trim_video_task, tasks, chunksize=1))
+    video_execution: dict[str, dict] = {}
+    for job, result in zip(video_jobs, executions, strict=True):
+        camera = job.get("camera")
+        if not isinstance(camera, str) or not camera:
+            raise ValueError("内部视频任务缺少相机标识")
+        mode = result.get("mode")
+        encoded = int(result.get("encoded_frames") or 0)
+        summary = video_execution.setdefault(
+            camera,
+            {"link": 0, "remux": 0, "reencode": 0, "encoded_frames": 0},
+        )
+        if mode not in {"link", "remux", "reencode"}:
+            raise ValueError("内部视频编码统计无效")
+        summary[mode] += 1
+        summary["encoded_frames"] += encoded
+    metrics_path = spec.get("metrics_path")
+    if metrics_path:
+        _write_internal_json(
+            Path(metrics_path),
+            {
+                "video_jobs": len(video_jobs),
+                "video_workers": workers,
+                "video_threads": threads,
+                "video": video_execution,
+                "encoded_frames": sum(
+                    item["encoded_frames"] for item in video_execution.values()
+                ),
+                "reencoded_video_jobs": sum(
+                    item["reencode"] for item in video_execution.values()
+                ),
+            },
+        )
 
     for job in video_jobs:
         if version == "v2.1":
@@ -603,7 +629,9 @@ def trim(spec: dict) -> dict:
         _jsonl(destination / "meta/episodes.jsonl", rows)
         _jsonl(destination / "meta/episodes_stats.jsonl", stats_rows)
     splits = {}
-    for name, bounds in info.get("splits", {"train": f"0:{source.metadata.total_episodes}"}).items():
+    for name, bounds in info.get(
+        "splits", {"train": f"0:{source.metadata.total_episodes}"}
+    ).items():
         start, end = (int(value) for value in bounds.split(":"))
         splits[name] = (
             f"{sum(output['source_index'] < start for output in outputs)}:"
@@ -621,13 +649,14 @@ def trim(spec: dict) -> dict:
             total_videos=len(outputs) * len(source.metadata.video_keys),
         )
     _write_metadata(destination / "meta/info.json", info)
-    common = (
-        set.intersection(*[set(stats) for stats in moments]) if moments else set()
-    )
+    common = set.intersection(*[set(stats) for stats in moments]) if moments else set()
     _write_metadata(
         destination / "meta/stats.json",
         aggregate_episode_stats(
-            [{key: value for key, value in stats.items() if key in common} for stats in moments]
+            [
+                {key: value for key, value in stats.items() if key in common}
+                for stats in moments
+            ]
         )
         if moments
         else {},
@@ -642,9 +671,9 @@ def trim(spec: dict) -> dict:
         table = checked.read_episode(episode)
         if table.num_rows != episode.length:
             raise ValueError(f"Episode {episode.index} 行数与元数据不一致")
-        if "frame_index" in table.column_names and table["frame_index"].to_pylist() != list(
-            range(episode.length)
-        ):
+        if "frame_index" in table.column_names and table[
+            "frame_index"
+        ].to_pylist() != list(range(episode.length)):
             raise ValueError(f"Episode {episode.index} 的 frame_index 不连续")
         if "index" in table.column_names and table["index"].to_pylist() != list(
             range(offset, offset + episode.length)
@@ -673,6 +702,477 @@ def trim(spec: dict) -> dict:
         "video_workers": workers,
         "video_threads": threads,
     }
+
+
+def _require(condition, message):
+    if not condition:
+        raise ValueError(message)
+
+
+def _integer(value, label: str, minimum: int = 0) -> int:
+    if type(value) is not int or value < minimum:
+        raise ValueError(f"{label} 必须为整数且 ≥ {minimum}")
+    return value
+
+
+def _confined_relative(root: Path, relative, label: str) -> Path:
+    if not isinstance(relative, str) or not relative:
+        raise ValueError(f"{label} 路径模板无效")
+    candidate = Path(relative)
+    _require(
+        not candidate.is_absolute()
+        and "\\" not in relative
+        and all(part not in ("", ".", "..") for part in candidate.parts),
+        f"{label} 路径越界：{relative}",
+    )
+    return root / candidate
+
+
+def _stats_match_frames(value, frames: int) -> bool:
+    if isinstance(value, (list, tuple)):
+        return bool(value) and all(
+            type(item) is int and item == frames for item in value
+        )
+    return type(value) is int and value == frames
+
+
+def _verify_stats(root: Path, info: dict, version: str, plans: list[dict], fps: float):
+    import numpy as np
+
+    features = info.get("features") or {}
+    numeric = {
+        name: feature
+        for name, feature in features.items()
+        if isinstance(feature, dict)
+        and feature.get("dtype") in {"float32", "float64", "int64", "int32", "bool"}
+    }
+
+    def check_entry(name: str, entry, frames: int):
+        feature = numeric[name]
+        shape = feature.get("shape") or [1]
+        dimension = 1
+        for value in shape:
+            dimension *= value
+        _require(isinstance(entry, dict), f"统计缺少特征 {name}")
+        _require(
+            _stats_match_frames(entry.get("count"), frames),
+            f"统计 {name}/count 与帧数不一致",
+        )
+        for statistic in ("min", "max", "mean", "std"):
+            values = entry.get(statistic)
+            _require(
+                isinstance(values, list)
+                and (len(values) == dimension or (dimension == 1 and len(values) == 1))
+                and bool(np.isfinite(np.asarray(values, dtype=float)).all()),
+                f"统计 {name}/{statistic} 无效",
+            )
+
+    if version == "v3.0":
+        stats_path = root / "meta/stats.json"
+        _require(stats_path.is_file(), "缺少 meta/stats.json")
+        stats = _read_json(stats_path)
+        _require(bool(stats), "meta/stats.json 不能为空")
+        for name in ("observation.state", "action"):
+            if name in numeric:
+                check_entry(
+                    name, stats.get(name), sum(p["output_frames"] for p in plans)
+                )
+        for name, entry in stats.items():
+            if name in numeric:
+                check_entry(name, entry, sum(p["output_frames"] for p in plans))
+        return
+
+    stats_path = root / "meta/episodes_stats.jsonl"
+    _require(stats_path.is_file(), "缺少 meta/episodes_stats.jsonl")
+    rows = [
+        json.loads(line)
+        for line in stats_path.read_text(encoding="utf-8").splitlines()
+        if line.strip()
+    ]
+    _require(len(rows) == len(plans), "逐集统计数量与 Episode 数量不一致")
+    rows.sort(key=lambda row: _integer(row.get("episode_index"), "episode_index"))
+    for row, plan in zip(rows, plans, strict=True):
+        _require(
+            row["episode_index"] == plan["episode_index"],
+            "逐集统计的 episode_index 不连续",
+        )
+        stats = row.get("stats")
+        _require(isinstance(stats, dict), "逐集统计缺少 stats 对象")
+        for name in ("observation.state", "action"):
+            if name in numeric:
+                check_entry(name, stats.get(name), plan["output_frames"])
+
+
+def verify_pretrimmed(spec: dict) -> dict:
+    """Validate a pre-encode trimmed dataset without rewriting any file."""
+
+    import av
+    import numpy as np
+    import pyarrow.parquet as pq
+    from letools.plugins import open_dataset
+    from letools.validation import validate_dataset
+
+    from pipeline.shared.video import video_frame_size
+
+    root = Path(spec["dataset"]).resolve()
+    version = spec.get("version")
+    _require(version in {"v2.1", "v3.0"}, "不支持的 LeRobot 版本")
+    fps = float(spec["fps"])
+    _require(fps > 0 and np.isfinite(fps), "FPS 无效")
+    raw_plans = spec.get("plans")
+    _require(isinstance(raw_plans, list) and raw_plans, "缺少前置裁剪计划")
+    plans = sorted(
+        raw_plans, key=lambda plan: _integer(plan.get("episode_index"), "episode_index")
+    )
+    expected_ids = list(range(len(plans)))
+    _require(
+        [plan["episode_index"] for plan in plans] == expected_ids,
+        "前置裁剪计划的 Episode 编号不连续",
+    )
+    for plan in plans:
+        _integer(plan.get("frames"), "frames", 1)
+        _integer(plan.get("output_frames"), "output_frames", 1)
+        ranges = plan.get("ranges")
+        _require(isinstance(ranges, list) and ranges, "前置裁剪计划缺少保留区间")
+    expected_episodes = len(plans)
+    expected_frames = sum(plan["output_frames"] for plan in plans)
+    source_frames = sum(plan["frames"] for plan in plans)
+    _require(expected_frames > 0, "前置裁剪计划没有保留帧")
+
+    report = validate_dataset(root, deep=True)
+    _require(report.valid, "数据集结构校验失败：" + "; ".join(report.errors[:5]))
+    source = open_dataset(root)
+    metadata = source.metadata
+    info = metadata.info
+    _require(metadata.version == version, "数据集版本与任务快照不一致")
+    _require(
+        metadata.total_episodes == expected_episodes,
+        "Episode 数量与前置裁剪计划不一致",
+    )
+    _require(
+        metadata.total_frames == expected_frames,
+        "总帧数与前置裁剪计划不一致",
+    )
+    _require(
+        abs(float(info.get("fps")) - fps) <= 1e-9,
+        "FPS 与前置裁剪任务不一致",
+    )
+    features = info.get("features") or {}
+    chunks_size = _integer(int(info.get("chunks_size", 1000)), "chunks_size", 1)
+    cameras = {
+        name: feature
+        for name, feature in features.items()
+        if isinstance(feature, dict) and feature.get("dtype") == "video"
+    }
+
+    meta_rows = _original_rows(source, version)
+    _require(
+        set(meta_rows) == set(expected_ids),
+        "Episode 元数据编号与前置裁剪计划不一致",
+    )
+    episodes = list(source.episodes)
+    _require(
+        [episode.index for episode in episodes] == expected_ids,
+        "Episode 索引不连续",
+    )
+    plans_by_id = {plan["episode_index"]: plan for plan in plans}
+    data_segments: dict[Path, list[dict]] = defaultdict(list)
+    video_ranges: dict[Path, list[dict]] = defaultdict(list)
+    offset = 0
+    for eid in expected_ids:
+        plan = plans_by_id[eid]
+        length = plan["output_frames"]
+        episode = episodes[eid]
+        _require(episode.length == length, f"Episode {eid} 帧数与计划不一致")
+        row = meta_rows[eid]
+        _require(
+            row.get("episode_index") == eid
+            and _integer(row.get("length"), "length", 1) == length,
+            f"Episode {eid} 元数据长度不一致",
+        )
+        if version == "v3.0":
+            start, end = row.get("dataset_from_index"), row.get("dataset_to_index")
+            _require(
+                type(start) is int
+                and type(end) is int
+                and start == offset
+                and end - start == length,
+                f"Episode {eid} 的全局切片边界不连续",
+            )
+            data_chunk = _integer(row.get("data/chunk_index"), "data/chunk_index")
+            data_file = _integer(row.get("data/file_index"), "data/file_index")
+            data_path = _confined_relative(
+                root,
+                info["data_path"].format(chunk_index=data_chunk, file_index=data_file),
+                "data",
+            )
+            data_segments[data_path].append(
+                {
+                    "episode_index": eid,
+                    "start": start,
+                    "length": length,
+                    "first_in_file": not data_segments[data_path],
+                }
+            )
+            for camera in cameras:
+                prefix = f"videos/{camera}/"
+                video_chunk = _integer(
+                    row.get(prefix + "chunk_index"), prefix + "chunk_index"
+                )
+                video_file = _integer(
+                    row.get(prefix + "file_index"), prefix + "file_index"
+                )
+                started = row.get(prefix + "from_timestamp")
+                stopped = row.get(prefix + "to_timestamp")
+                _require(
+                    type(started) in (int, float)
+                    and type(stopped) in (int, float)
+                    and np.isfinite(started)
+                    and np.isfinite(stopped)
+                    and 0 <= started < stopped
+                    and abs((stopped - started) * fps - length) <= 0.1,
+                    f"Episode {eid} 的 {camera} 视频区间与帧数不一致",
+                )
+                video_path = _confined_relative(
+                    root,
+                    info["video_path"].format(
+                        video_key=camera,
+                        chunk_index=video_chunk,
+                        file_index=video_file,
+                    ),
+                    "video",
+                )
+                video_ranges[video_path].append(
+                    {
+                        "camera": camera,
+                        "start": float(started),
+                        "end": float(stopped),
+                        "frames": length,
+                        "episode_index": eid,
+                    }
+                )
+        else:
+            episode_chunk = eid // chunks_size
+            data_path = _confined_relative(
+                root,
+                info["data_path"].format(
+                    episode_index=eid, episode_chunk=episode_chunk
+                ),
+                "data",
+            )
+            data_segments[data_path].append(
+                {
+                    "episode_index": eid,
+                    "start": offset,
+                    "length": length,
+                    "first_in_file": True,
+                }
+            )
+            for camera in cameras:
+                video_path = _confined_relative(
+                    root,
+                    info["video_path"].format(
+                        video_key=camera,
+                        episode_index=eid,
+                        episode_chunk=episode_chunk,
+                    ),
+                    "video",
+                )
+                video_ranges[video_path].append(
+                    {
+                        "camera": camera,
+                        "start": 0.0,
+                        "end": length / fps,
+                        "frames": length,
+                        "episode_index": eid,
+                    }
+                )
+        offset += length
+    _require(offset == expected_frames, "逐集帧数总和不等于数据集总帧数")
+
+    for segments in data_segments.values():
+        segments.sort(key=lambda segment: segment["start"])
+
+    referenced_data = set(data_segments)
+    actual_data = (
+        {path.resolve() for path in (root / "data").rglob("*.parquet")}
+        if (root / "data").is_dir()
+        else set()
+    )
+    _require(
+        actual_data == referenced_data,
+        "存在未索引或缺失的数据分片",
+    )
+    for path, segments in data_segments.items():
+        _require(path.is_file(), f"缺少数据分片：{path.relative_to(root)}")
+        parquet = pq.ParquetFile(path)
+        total = sum(segment["length"] for segment in segments)
+        _require(
+            parquet.metadata.num_rows == total,
+            f"数据分片行数不匹配：{path.relative_to(root)}",
+        )
+        names = set(parquet.schema_arrow.names)
+        required = {"index", "frame_index", "episode_index", "timestamp"}
+        _require(required <= names, f"数据分片缺少必要列：{path.relative_to(root)}")
+        segment_index = segment_position = seen = 0
+        for batch in parquet.iter_batches(
+            batch_size=4096,
+            columns=["index", "frame_index", "episode_index", "timestamp"],
+        ):
+            columns = {
+                name: batch.column(position).to_pylist()
+                for position, name in enumerate(batch.schema.names)
+            }
+            for row_index in range(batch.num_rows):
+                while (
+                    segment_index < len(segments)
+                    and segment_position >= segments[segment_index]["length"]
+                ):
+                    segment_index += 1
+                    segment_position = 0
+                _require(
+                    segment_index < len(segments),
+                    "数据分片实际行数超过 Episode 元数据",
+                )
+                segment = segments[segment_index]
+                global_index = segment["start"] + segment_position
+                _require(
+                    columns["index"][row_index] == global_index,
+                    "数据分片全局 index 不连续",
+                )
+                _require(
+                    columns["frame_index"][row_index] == segment_position,
+                    "数据分片 frame_index 不连续",
+                )
+                _require(
+                    columns["episode_index"][row_index] == segment["episode_index"],
+                    "数据分片 episode_index 与元数据不一致",
+                )
+                _require(
+                    abs(float(columns["timestamp"][row_index]) - segment_position / fps)
+                    <= 1e-4,
+                    "数据分片时间戳与固定采样时钟不一致",
+                )
+                segment_position += 1
+                seen += 1
+        _require(
+            seen == total and segment_index == len(segments) - 1,
+            "数据分片行数与元数据不一致",
+        )
+
+    _verify_stats(root, info, version, plans, fps)
+
+    referenced_videos = set(video_ranges)
+    actual_videos = (
+        {path.resolve() for path in (root / "videos").rglob("*.mp4")}
+        if (root / "videos").is_dir()
+        else set()
+    )
+    _require(
+        actual_videos == referenced_videos,
+        "存在未索引或缺失的视频分片",
+    )
+    decoded_video_frames = 0
+    for path, ranges in video_ranges.items():
+        ranges.sort(key=lambda entry: entry["start"])
+        camera = ranges[0]["camera"]
+        _require(
+            all(entry["camera"] == camera for entry in ranges),
+            "同一视频文件被多个相机索引",
+        )
+        feature = cameras[camera]
+        height, width = video_frame_size(camera, feature)
+        cursor = 0.0
+        ranges_expected = []
+        for entry in ranges:
+            _require(
+                abs(entry["start"] - cursor) * fps <= 0.1,
+                f"{path.relative_to(root)} 的视频区间有重叠或空洞",
+            )
+            ranges_expected.append(
+                {
+                    "start_frame": round(entry["start"] * fps),
+                    "length": entry["frames"],
+                    "seen": 0,
+                }
+            )
+            cursor = entry["end"]
+        _require(path.is_file(), f"缺少视频文件：{path.relative_to(root)}")
+        file_frames = 0
+        with av.open(str(path)) as container:
+            _require(
+                len(container.streams.video) == 1 and not container.streams.audio,
+                f"{path.relative_to(root)} 必须是单视频流且无音频",
+            )
+            stream = container.streams.video[0]
+            _require(
+                stream.codec_context.name == "h264"
+                and stream.codec_context.format is not None
+                and stream.codec_context.format.name == "yuv420p",
+                f"{path.relative_to(root)} 必须为 H.264 yuv420p",
+            )
+            _require(
+                stream.width == width and stream.height == height,
+                f"{path.relative_to(root)} 分辨率与 features 不一致",
+            )
+            _require(
+                stream.average_rate is not None
+                and abs(float(stream.average_rate) - fps) <= 1e-3,
+                f"{path.relative_to(root)} 的 FPS 与数据集不一致",
+            )
+            range_index = 0
+            for frame in container.decode(stream):
+                _require(
+                    frame.pts is not None,
+                    f"{path.relative_to(root)} 存在缺少时间戳的视频帧",
+                )
+                position = float(frame.pts * frame.time_base) * fps
+                _require(
+                    abs(position - file_frames) <= 0.1,
+                    f"{path.relative_to(root)} 的视频帧时间戳不连续",
+                )
+                while (
+                    range_index < len(ranges_expected)
+                    and ranges_expected[range_index]["seen"]
+                    >= ranges_expected[range_index]["length"]
+                ):
+                    range_index += 1
+                _require(
+                    range_index < len(ranges_expected),
+                    f"{path.relative_to(root)} 的实际解码帧数超过元数据",
+                )
+                ranges_expected[range_index]["seen"] += 1
+                file_frames += 1
+                decoded_video_frames += 1
+        _require(
+            all(entry["seen"] == entry["length"] for entry in ranges_expected),
+            f"{path.relative_to(root)} 的相机实际帧数与 Episode 不一致",
+        )
+
+    return {
+        "validated": True,
+        "deep_validated": True,
+        "deep_validation_coverage": (
+            "metadata+rows+index+frame_index+timestamps+chunks+videos+stats"
+        ),
+        "version": version,
+        "episodes": expected_episodes,
+        "frames": expected_frames,
+        "source_frames": source_frames,
+        "video_files": len(video_ranges),
+        "decoded_video_frames": decoded_video_frames,
+    }
+
+
+def _write_internal_json(path: Path, value: dict) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    temporary = path.with_name(f".{path.name}.{os.getpid()}.tmp")
+    try:
+        temporary.write_text(json.dumps(value, ensure_ascii=False), encoding="utf-8")
+        os.replace(temporary, path)
+    except BaseException:
+        temporary.unlink(missing_ok=True)
+        raise
 
 
 def _normalize_cuts(raw, length: int) -> list[tuple[int, int]]:
@@ -718,7 +1218,9 @@ def manual_plan(spec: dict) -> list[dict]:
     if spec.get("uniform") is not None:
         result = uniform_preflight(spec)
         if not result["valid"]:
-            invalid = [str(row["episode_index"]) for row in result["episodes"] if row["error"]]
+            invalid = [
+                str(row["episode_index"]) for row in result["episodes"] if row["error"]
+            ]
             raise ValueError("统一裁剪会越界或裁空 Episode：" + ", ".join(invalid))
         return result["episodes"]
 
@@ -782,18 +1284,22 @@ def trim_manual(spec: dict) -> dict:
 
 def uniform_preflight(spec: dict) -> dict:
     from letools.plugins import open_dataset
+
     from pipeline.server.uniform_trim import uniform_plan
 
     source = open_dataset(Path(spec["source"]))
     result = uniform_plan(source.episodes, source.metadata.fps, spec["uniform"])
-    if result["frames"] != source.metadata.total_frames or result["episode_count"] != source.metadata.total_episodes:
+    if (
+        result["frames"] != source.metadata.total_frames
+        or result["episode_count"] != source.metadata.total_episodes
+    ):
         raise ValueError("数据集总帧数或 Episode 数与明细不一致，请先修复元数据")
     return result
 
 
 def _write_metadata(path: Path, value: dict) -> None:
-    from pipeline.shared.core import atomic_json
     from pipeline.server.storage import share_data_path
+    from pipeline.shared.core import atomic_json
 
     atomic_json(path, value)
     share_data_path(path)
@@ -810,13 +1316,21 @@ def run(spec_path: str) -> dict:
         return trim(spec)
     if mode == "trim-manual":
         return trim_manual(spec)
+    if mode == "verify-pretrimmed":
+        return verify_pretrimmed(spec)
     raise ValueError("未知的裁剪任务模式")
 
 
 def main() -> None:
     if sys.argv[1:] == ["--uniform-preflight"]:
         try:
-            print(json.dumps(uniform_preflight(json.load(sys.stdin)), ensure_ascii=False, allow_nan=False))
+            print(
+                json.dumps(
+                    uniform_preflight(json.load(sys.stdin)),
+                    ensure_ascii=False,
+                    allow_nan=False,
+                )
+            )
         except Exception as exc:
             print(str(exc), file=sys.stderr)
             raise SystemExit(1) from None

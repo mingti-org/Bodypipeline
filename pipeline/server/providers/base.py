@@ -9,9 +9,9 @@ from pipeline.shared.core import DomainError
 from pipeline.shared.runtime import RobotRuntime
 
 # Argus names recordings by how they were made, not by robot model. Profiles
-# currently describe leader/follower teleoperation; a robot with another
-# capture mode may set "annotation_rig" once that mode is supported.
-ANNOTATION_RIGS = ("teleop_arms", "handheld_gripper", "ego_head")
+# declare their capture rig explicitly; a simulation corpus is not labelled as
+# real-world teleoperation.
+ANNOTATION_RIGS = ("teleop_arms", "handheld_gripper", "ego_head", "simulation")
 
 
 def annotation_rig(profile: dict) -> str:
@@ -103,6 +103,16 @@ class RobotProvider(Protocol):
         """Describe supported per-job options from trusted Profile configuration."""
         return {}
 
+    def service_capabilities(self, profile: dict) -> dict:
+        """Describe which end-to-end capabilities this Runtime can serve.
+
+        Capabilities are explicit and independent: a processed LeRobot delivery
+        can be registered, viewed and checked without claiming that raw capture
+        conversion, replay or execution backends exist. Uppercase keys:
+        ``conversion`` / ``quality`` / ``replay`` / ``execute``.
+        """
+        return {}
+
     def prepare(
         self, raw: Path, dest: Path, profile: dict, *, options: dict | None = None
     ) -> dict:
@@ -134,6 +144,10 @@ class RobotProvider(Protocol):
         *,
         synthetic: bool = False,
     ) -> None: ...
+
+    def patched_dataset_paths(
+        self, profile: dict, *, synthetic: bool = False
+    ) -> list[str]: ...
 
     def lineage_metadata(self, profile: dict) -> dict: ...
 
@@ -178,8 +192,32 @@ class RobotProvider(Protocol):
         return configured_interval_policy(profile)
 
 
+class ConversionPlanningProvider(Protocol):
+    """Optional, explicit conversion-time pre-planning capability.
+
+    Providers that implement this protocol opt in from the trusted registry.
+    Older Providers remain on the full-length prepare + post-conversion trim
+    path without receiving new keyword arguments.
+    """
+
+    def conversion_signal_spec(
+        self, profile: dict, target_format: str, options: dict | None
+    ) -> dict | None: ...
+
+    def prepare_for_conversion(
+        self,
+        raw: Path,
+        dest: Path,
+        profile: dict,
+        *,
+        options: dict | None,
+        context: dict,
+    ) -> dict: ...
+
+
 __all__ = [
     "ANNOTATION_RIGS",
+    "ConversionPlanningProvider",
     "RobotProvider",
     "RobotRuntime",
     "annotation_rig",

@@ -1,7 +1,13 @@
 "use client";
 
+import Link from "next/link";
 import React, { useCallback, useEffect, useRef, useState } from "react";
-import { EpisodeRatingPanel, EpisodeCode } from "@/components/episode-rating";
+import {
+  EpisodeCode,
+  EpisodeRatingPanel,
+  EpisodeRatingBadge,
+  useEpisodeRatings,
+} from "@/components/episode-rating";
 import {
   SidebarResizeHandle,
   useSidebarResize,
@@ -28,6 +34,8 @@ type Report = {
   ended: boolean;
   error: boolean;
 };
+type PaneReport = Report & { elapsed: number; duration: number };
+type ViewClip = { camera: string; clip?: BatchClip };
 type Seek = { id: number; progress: number };
 const time = (value: number) =>
   `${Math.floor(value / 60)}:${Math.floor(value % 60)
@@ -35,38 +43,30 @@ const time = (value: number) =>
     .padStart(2, "0")}`;
 const message = (error: unknown) =>
   error instanceof Error ? error.message : String(error);
+const cameraLabel = (camera: string) =>
+  camera.replace(/^observation\.images?\./, "");
 
-function VideoCard({
+function VideoPane({
+  camera,
   clip,
-  episode,
-  repoId,
   playing,
   rate,
   seek,
-  focused,
-  onFocus,
   onReport,
 }: {
+  camera: string;
   clip?: BatchClip;
-  episode: number;
-  repoId: string;
   playing: boolean;
   rate: number;
   seek: Seek;
-  focused: boolean;
-  onFocus: (episode: number | null) => void;
-  onReport: (episode: number, report: Report) => void;
+  onReport: (camera: string, report: PaneReport) => void;
 }) {
-  const { has, toggle } = useFlaggedEpisodes();
   const video = useRef<HTMLVideoElement>(null);
-  const article = useRef<HTMLElement>(null);
   const command = useRef({ playing, rate, seek });
   command.current = { playing, rate, seek };
   const [ready, setReady] = useState(false);
   const [error, setError] = useState(clip ? "" : "该 Episode 缺少此视角");
-  const [elapsed, setElapsed] = useState(0);
   const [ended, setEnded] = useState(false);
-  const [duration, setDuration] = useState(0);
 
   const report = useCallback(() => {
     const element = video.current;
@@ -78,15 +78,16 @@ function VideoCard({
       element.pause();
       if (element.currentTime > end + 0.001) element.currentTime = end;
     }
-    setElapsed(position);
     setEnded(complete);
-    onReport(episode, {
+    onReport(camera, {
       ready: true,
       error: false,
       ended: complete,
+      elapsed: position,
+      duration: Math.max(0, end - start),
       progress: end > start ? Math.min(1, position / (end - start)) : 1,
     });
-  }, [clip, episode, onReport]);
+  }, [camera, clip, onReport]);
   const play = useCallback(() => {
     const element = video.current;
     if (!element || !clip || !Number.isFinite(element.duration)) return;
@@ -102,14 +103,16 @@ function VideoCard({
             ? "播放被浏览器阻止，请再点一次全部播放"
             : "视频无法播放，请重试或单条查看",
         );
-        onReport(episode, {
+        onReport(camera, {
           progress: 0,
           ready: true,
           ended: false,
           error: true,
+          elapsed: 0,
+          duration: 0,
         });
       });
-  }, [clip, episode, onReport]);
+  }, [camera, clip, onReport]);
   const position = useCallback(
     (progress: number) => {
       const element = video.current;
@@ -136,11 +139,13 @@ function VideoCard({
     else element.pause();
   }, [playing, rate, ready, play]);
   useEffect(() => {
-    onReport(episode, {
+    onReport(camera, {
       progress: 0,
       ready: false,
       ended: false,
       error: !clip,
+      elapsed: 0,
+      duration: 0,
     });
     const element = video.current;
     // React development StrictMode replays effects while retaining the node.
@@ -155,14 +160,16 @@ function VideoCard({
         element.removeAttribute("src");
         element.load();
       }
-      onReport(episode, {
+      onReport(camera, {
         progress: 0,
         ready: false,
         ended: false,
         error: false,
+        elapsed: 0,
+        duration: 0,
       });
     };
-  }, [clip, episode, onReport]);
+  }, [camera, clip, onReport]);
   useEffect(() => {
     const element = video.current;
     if (!element || !playing || !ready) return;
@@ -190,6 +197,140 @@ function VideoCard({
       clearInterval(timer);
     };
   }, [playing, ready, report, clip]);
+
+  return (
+    <div className="batch-video-pane">
+      {clip && (
+        <video
+          ref={video}
+          src={clip.url}
+          muted
+          playsInline
+          preload="metadata"
+          onLoadedMetadata={() => {
+            const element = video.current!;
+            if (
+              !Number.isFinite(element.duration) ||
+              element.duration <= clip.start
+            ) {
+              setError("视频时长与 Episode 元数据不匹配");
+              onReport(camera, {
+                progress: 0,
+                ready: false,
+                ended: false,
+                error: true,
+                elapsed: 0,
+                duration: 0,
+              });
+              return;
+            }
+            setError("");
+            element.playbackRate = command.current.rate;
+            setReady(true);
+          }}
+          onTimeUpdate={report}
+          onSeeked={() => {
+            report();
+            if (command.current.playing) play();
+          }}
+          onEnded={report}
+          onError={() => {
+            setError("视频加载失败，请单条查看或刷新重试");
+            onReport(camera, {
+              progress: 0,
+              ready: false,
+              ended: false,
+              error: true,
+              elapsed: 0,
+              duration: 0,
+            });
+          }}
+        />
+      )}
+      <span className="batch-camera-label" title={camera}>
+        {cameraLabel(camera)}
+      </span>
+      {(!ready || error) && (
+        <div className={`batch-video-state ${error ? "is-error" : ""}`}>
+          {error || "正在加载视频…"}
+        </div>
+      )}
+      {ended && !error && <span className="batch-ended">已播完</span>}
+    </div>
+  );
+}
+
+function VideoCard({
+  views,
+  episode,
+  repoId,
+  playing,
+  rate,
+  seek,
+  focused,
+  onFocus,
+  onReport,
+}: {
+  views: ViewClip[];
+  episode: number;
+  repoId: string;
+  playing: boolean;
+  rate: number;
+  seek: Seek;
+  focused: boolean;
+  onFocus: (episode: number | null) => void;
+  onReport: (episode: number, report: Report) => void;
+}) {
+  const { has, toggle } = useFlaggedEpisodes();
+  const stage = useRef<HTMLDivElement>(null);
+  const article = useRef<HTMLElement>(null);
+  const reports = useRef(new Map<string, PaneReport>());
+  const [display, setDisplay] = useState({ elapsed: 0, duration: 0 });
+  const viewKey = views.map((view) => view.camera).join("|");
+
+  const handleReport = useCallback(
+    (camera: string, report: PaneReport) => {
+      reports.current.set(camera, report);
+      const keys = viewKey ? viewKey.split("|") : [];
+      const present = keys
+        .map((key) => reports.current.get(key))
+        .filter((row): row is PaneReport => Boolean(row));
+      const playable = present.filter((row) => row.ready && !row.error);
+      const ready =
+        keys.length > 0 &&
+        keys.every((key) => {
+          const row = reports.current.get(key);
+          return Boolean(row?.ready && !row.error);
+        });
+      const ended =
+        keys.length > 0 &&
+        keys.every((key) => Boolean(reports.current.get(key)?.ended));
+      const error = keys.some((key) =>
+        Boolean(reports.current.get(key)?.error),
+      );
+      const progress = present.length
+        ? Math.min(...present.map((row) => row.progress))
+        : 0;
+      const lead = (playable.length ? playable : present).reduce<
+        PaneReport | null
+      >((best, row) => (!best || row.progress < best.progress ? row : best), null);
+      const elapsed = lead?.elapsed ?? 0;
+      const duration = lead?.duration ?? 0;
+      setDisplay((previous) =>
+        previous.elapsed === elapsed && previous.duration === duration
+          ? previous
+          : { elapsed, duration },
+      );
+      onReport(episode, {
+        progress: ended ? 1 : progress,
+        ready,
+        ended,
+        error,
+      });
+    },
+    [episode, onReport, viewKey],
+  );
+
   useEffect(() => {
     if (!focused) return;
     const previous = document.activeElement as HTMLElement | null;
@@ -226,7 +367,7 @@ function VideoCard({
   return (
     <article
       ref={article}
-      className={`batch-card ${has(episode) ? "is-flagged" : ""} ${focused ? "is-focused" : ""}`}
+      className={`batch-card ${views.length > 1 ? "is-dual" : ""} ${has(episode) ? "is-flagged" : ""} ${focused ? "is-focused" : ""}`}
       data-episode={episode}
       role={focused ? "dialog" : undefined}
       aria-modal={focused || undefined}
@@ -255,62 +396,21 @@ function VideoCard({
         )}
       </header>
       <div
-        className="batch-stage"
+        ref={stage}
+        className={`batch-stage${views.length > 1 ? " is-dual" : ""}`}
         onDoubleClick={() => onFocus(focused ? null : episode)}
       >
-        {clip && (
-          <video
-            ref={video}
-            src={clip.url}
-            muted
-            playsInline
-            preload="metadata"
-            onLoadedMetadata={() => {
-              const element = video.current!;
-              if (
-                !Number.isFinite(element.duration) ||
-                element.duration <= clip.start
-              ) {
-                setError("视频时长与 Episode 元数据不匹配");
-                onReport(episode, {
-                  progress: 0,
-                  ready: false,
-                  ended: false,
-                  error: true,
-                });
-                return;
-              }
-              setDuration(
-                Math.min(clip.end ?? element.duration, element.duration) -
-                  clip.start,
-              );
-              setError("");
-              element.playbackRate = command.current.rate;
-              setReady(true);
-            }}
-            onTimeUpdate={report}
-            onSeeked={() => {
-              report();
-              if (command.current.playing) play();
-            }}
-            onEnded={report}
-            onError={() => {
-              setError("视频加载失败，请单条查看或刷新重试");
-              onReport(episode, {
-                progress: 0,
-                ready: false,
-                ended: false,
-                error: true,
-              });
-            }}
+        {views.map(({ camera, clip }) => (
+          <VideoPane
+            key={camera}
+            camera={camera}
+            clip={clip}
+            playing={playing}
+            rate={rate}
+            seek={seek}
+            onReport={handleReport}
           />
-        )}
-        {(!ready || error) && (
-          <div className={`batch-video-state ${error ? "is-error" : ""}`}>
-            {error || "正在加载视频…"}
-          </div>
-        )}
-        {ended && !error && <span className="batch-ended">已播完</span>}
+        ))}
         {!focused && (
           <button
             type="button"
@@ -325,18 +425,21 @@ function VideoCard({
       <div className="batch-card-progress">
         <span
           style={{
-            width: `${duration ? Math.min(100, (elapsed / duration) * 100) : 0}%`,
+            width: `${display.duration ? Math.min(100, (display.elapsed / display.duration) * 100) : 0}%`,
           }}
         />
       </div>
       <footer>
         <span>
-          {time(elapsed)} <small>/ {ready ? time(duration) : "--:--"}</small>
+          {time(display.elapsed)}{" "}
+          <small>/ {display.duration ? time(display.duration) : "--:--"}</small>
         </span>
-        <a
+        <Link
           href={`/${repoId}/episode_${episode}`}
           onClick={() => {
-            video.current?.pause();
+            stage.current
+              ?.querySelectorAll("video")
+              .forEach((element) => element.pause());
             try {
               sessionStorage.setItem("activeTab", "annotations");
             } catch {
@@ -345,7 +448,7 @@ function VideoCard({
           }}
         >
           单条标注 ↗
-        </a>
+        </Link>
       </footer>
       <EpisodeRatingPanel repoId={repoId} episode={episode} compact />
     </article>
@@ -355,11 +458,13 @@ function VideoCard({
 function BatchWall({ repoId }: { repoId: string }) {
   const resize = useSidebarResize();
   const flags = useFlaggedEpisodes();
+  const ratings = useEpisodeRatings(repoId);
   const [catalog, setCatalog] = useState<BatchCatalog | null>(null);
   const [error, setError] = useState("");
   const [loading, setLoading] = useState(true);
   const [generation, setGeneration] = useState(0);
   const [camera, setCamera] = useState("");
+  const [dual, setDual] = useState(true);
   const [size, setSize] = useState<GridSize>(9);
   const [page, setPage] = useState(0);
   const [onlyFlagged, setOnlyFlagged] = useState(false);
@@ -406,6 +511,7 @@ function BatchWall({ repoId }: { repoId: string }) {
         setCamera((previous) =>
           data.cameras.includes(previous) ? previous : data.cameras[0],
         );
+        setDual((previous) => (data.cameras.length > 1 ? previous : false));
         try {
           const preference = JSON.parse(
             sessionStorage.getItem(`batch-view:${repoId}`) || "null",
@@ -414,6 +520,8 @@ function BatchWall({ repoId }: { repoId: string }) {
             if (GRID_SIZES.includes(preference.size)) setSize(preference.size);
             if (data.cameras.includes(preference.camera))
               setCamera(preference.camera);
+            if (typeof preference.dual === "boolean")
+              setDual(preference.dual);
             if (Number.isSafeInteger(preference.page) && preference.page >= 0)
               setPage(preference.page);
             if ([0.5, 1, 1.5, 2, 4].includes(preference.rate))
@@ -437,17 +545,42 @@ function BatchWall({ repoId }: { repoId: string }) {
     };
   }, [repoId, generation, flags.remap]);
 
+  const cameras = catalog?.cameras ?? [];
+  const dualActive = dual && cameras.length > 1;
+  const singleCamera = cameras.includes(camera) ? camera : cameras[0] ?? "";
+  const activeCameras = dualActive
+    ? cameras
+    : singleCamera
+      ? [singleCamera]
+      : [];
+  const cameraKey = activeCameras.join(",");
   useEffect(() => {
     if (!catalog || !saved.current) return;
     try {
       sessionStorage.setItem(
         `batch-view:${repoId}`,
-        JSON.stringify({ size, camera, page, rate, onlyFlagged }),
+        JSON.stringify({
+          size,
+          camera,
+          dual: dualActive,
+          page,
+          rate,
+          onlyFlagged,
+        }),
       );
     } catch {
       /* optional */
     }
-  }, [catalog, repoId, size, camera, page, rate, onlyFlagged]);
+  }, [
+    catalog,
+    repoId,
+    size,
+    camera,
+    dualActive,
+    page,
+    rate,
+    onlyFlagged,
+  ]);
   const episodes =
     catalog?.episodes.filter(
       (id) => !trashed.has(id) && (!onlyFlagged || flags.has(id)),
@@ -456,7 +589,7 @@ function BatchWall({ repoId }: { repoId: string }) {
   const currentPage = Math.min(page, pages - 1);
   const visible = batchPage(episodes, currentPage, size);
   visibleRef.current = visible;
-  const batchKey = `${generation}:${size}:${camera}:${visible.join(",")}`;
+  const batchKey = `${generation}:${size}:${cameraKey}:${visible.join(",")}`;
   useEffect(() => {
     setPage((current) => Math.min(current, pages - 1));
   }, [pages]);
@@ -531,6 +664,7 @@ function BatchWall({ repoId }: { repoId: string }) {
             >
               Episode {episode}
               <EpisodeCode repoId={repoId} episode={episode} />
+              <EpisodeRatingBadge score={ratings.get(episode)} />
             </button>
           ))}
         </nav>
@@ -539,15 +673,19 @@ function BatchWall({ repoId }: { repoId: string }) {
       <main className="batch-preview">
         <header className="batch-heading">
           <div>
-            <a
+            <Link
               className="batch-back"
               href={`/${repoId}/episode_${visible[0] ?? 0}`}
             >
               ← 单条预览
-            </a>
+            </Link>
             <h1>批量视频预览</h1>
             <p>
-              {repoId} <span>· 同批 Episode，统一视角快速巡检</span>
+              {repoId}{" "}
+              <span>
+                · 同批 Episode，
+                {dualActive ? "双视角同步巡检" : "统一视角快速巡检"}
+              </span>
             </p>
           </div>
           <ThemeToggle />
@@ -573,13 +711,26 @@ function BatchWall({ repoId }: { repoId: string }) {
               视角{" "}
               <select
                 aria-label="统一视频视角"
-                value={camera}
+                value={dualActive ? "__dual__" : singleCamera}
                 disabled={!catalog || loading}
-                onChange={(event) => setCamera(event.target.value)}
+                onChange={(event) => {
+                  const value = event.target.value;
+                  if (value === "__dual__") {
+                    setDual(true);
+                  } else {
+                    setDual(false);
+                    setCamera(value);
+                  }
+                }}
               >
-                {catalog?.cameras.map((key) => (
+                {cameras.length > 1 && (
+                  <option value="__dual__">
+                    双视角（{cameras.length} 路同时播放）
+                  </option>
+                )}
+                {cameras.map((key) => (
                   <option key={key} value={key}>
-                    {key.replace(/^observation\.images?\./, "")}
+                    {cameraLabel(key)}
                   </option>
                 ))}
               </select>
@@ -670,9 +821,12 @@ function BatchWall({ repoId }: { repoId: string }) {
           <span>
             {loading
               ? "正在读取视频目录…"
-              : `${episodes.length} 条数据 · 本批 ${visible.length} 路 · 就绪 ${status.ready} · 播完 ${status.ended}${status.failed ? ` · 加载失败 ${status.failed}` : ""}`}
+              : `${episodes.length} 条数据 · 本批 ${visible.length} 条${dualActive ? ` × ${activeCameras.length} 视角` : ""} · 就绪 ${status.ready} · 播完 ${status.ended}${status.failed ? ` · 加载失败 ${status.failed}` : ""}`}
           </span>
-          <span>静音播放 · 拖动按各自时长定位 · 双击放大</span>
+          <span>
+            静音播放 ·{" "}
+            {dualActive ? "双视角同步播放" : "拖动按各自时长定位"} · 双击放大
+          </span>
         </div>
         {flags.storageError && (
           <p role="alert" className="batch-notice">
@@ -706,11 +860,17 @@ function BatchWall({ repoId }: { repoId: string }) {
             )}
           </div>
         ) : (
-          <div className={`batch-grid batch-grid-${size}`} key={batchKey}>
+          <div
+            className={`batch-grid batch-grid-${size}${dualActive ? " is-dual" : ""}`}
+            key={batchKey}
+          >
             {visible.map((episode) => (
               <VideoCard
-                key={`${camera}:${episode}`}
-                clip={catalog!.clips[camera]?.[episode]}
+                key={`${cameraKey}:${episode}`}
+                views={activeCameras.map((key) => ({
+                  camera: key,
+                  clip: catalog!.clips[key]?.[episode],
+                }))}
                 episode={episode}
                 repoId={repoId}
                 playing={playing}

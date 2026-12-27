@@ -21,7 +21,7 @@ from letools.plugins import open_dataset
 from letools.validation import validate_dataset
 
 from pipeline.server.stationary_trim import normalize_policy, resolve_policy
-from pipeline.server.trim_worker import _scalar_stats, run
+from pipeline.server.trim_worker import _scalar_stats, run, verify_pretrimmed
 
 FPS = 6
 FRAMES = 7
@@ -112,22 +112,38 @@ def _episode_stats(table: pa.Table) -> dict:
     }
 
 
-def fixture(root: Path, version: str = "v3.0") -> None:
+def _features(layout: str) -> dict:
+    if layout not in {"hwc", "chw"}:
+        raise ValueError(f"不支持的视频特征布局：{layout}")
+    features = json.loads(json.dumps(FEATURES))
+    if layout == "chw":
+        video = features["observation.images.head"]
+        video["shape"] = [3, 32, 32]
+        video["names"] = ["channels", "height", "width"]
+        video["info"] = {
+            **video.get("info", {}),
+            "video.height": 32,
+            "video.width": 32,
+            "video.channels": 3,
+        }
+    return features
+
+
+def fixture(root: Path, version: str = "v3.0", layout: str = "hwc") -> None:
+    features = _features(layout)
     if version == "v2.1":
-        _fixture_v21(root)
+        _fixture_v21(root, features)
     elif version == "v3.0":
-        _fixture_v30(root)
+        _fixture_v30(root, features)
     else:
         raise ValueError(f"不支持的 LeRobot 版本：{version}")
     assert validate_dataset(root, deep=True).valid, validate_dataset(root, deep=True)
 
 
-def _fixture_v30(root: Path) -> None:
+def _fixture_v30(root: Path, features: dict) -> None:
     (root / "meta/episodes/chunk-000").mkdir(parents=True)
     (root / "data/chunk-000").mkdir(parents=True)
-    _video(
-        root / "videos/observation.images.head/chunk-000/file-000.mp4", EPISODES
-    )
+    _video(root / "videos/observation.images.head/chunk-000/file-000.mp4", EPISODES)
     table = pa.concat_tables([_episode_table(episode) for episode in range(EPISODES)])
     pq.write_table(table, root / "data/chunk-000/file-000.parquet")
     info = {
@@ -139,7 +155,7 @@ def _fixture_v30(root: Path) -> None:
         "fps": FPS,
         "chunks_size": 1000,
         "splits": {"train": f"0:{EPISODES}"},
-        "features": FEATURES,
+        "features": features,
         "data_path": "data/chunk-{chunk_index:03d}/file-{file_index:03d}.parquet",
         "video_path": "videos/{video_key}/chunk-{chunk_index:03d}/file-{file_index:03d}.mp4",
     }
@@ -176,7 +192,7 @@ def _fixture_v30(root: Path) -> None:
     )
 
 
-def _fixture_v21(root: Path) -> None:
+def _fixture_v21(root: Path, features: dict) -> None:
     (root / "meta").mkdir(parents=True)
     for episode in range(EPISODES):
         table = _episode_table(episode)
@@ -199,7 +215,7 @@ def _fixture_v21(root: Path) -> None:
         "fps": FPS,
         "chunks_size": 1000,
         "splits": {"train": f"0:{EPISODES}"},
-        "features": FEATURES,
+        "features": features,
         "data_path": "data/chunk-{episode_chunk:03d}/episode_{episode_index:06d}.parquet",
         "video_path": "videos/{video_key}/chunk-{episode_chunk:03d}/episode_{episode_index:06d}.mp4",
     }
@@ -209,9 +225,7 @@ def _fixture_v21(root: Path) -> None:
     )
     (root / "meta/episodes.jsonl").write_text(
         "".join(
-            json.dumps(
-                {"episode_index": episode, "length": FRAMES, "tasks": ["Test."]}
-            )
+            json.dumps({"episode_index": episode, "length": FRAMES, "tasks": ["Test."]})
             + "\n"
             for episode in range(EPISODES)
         )
@@ -250,9 +264,7 @@ def inspect(root: Path) -> dict:
     videos = {}
     for path in sorted((root / "videos").rglob("*.mp4")):
         with av.open(str(path)) as video:
-            videos[str(path.relative_to(root))] = sum(
-                1 for _ in video.decode(video=0)
-            )
+            videos[str(path.relative_to(root))] = sum(1 for _ in video.decode(video=0))
     info = json.loads((root / "meta/info.json").read_text())
     return {
         "episodes": episodes,
@@ -263,9 +275,9 @@ def inspect(root: Path) -> dict:
     }
 
 
-def scenario(base: Path, version: str = "v3.0") -> dict:
+def scenario(base: Path, version: str = "v3.0", layout: str = "hwc") -> dict:
     source = base / "source"
-    fixture(source, version)
+    fixture(source, version, layout)
     info = json.loads((source / "meta/info.json").read_text())
     policy = normalize_policy(
         {
@@ -339,19 +351,38 @@ if __name__ == "__main__":
     if mode == "create":
         base = Path(sys.argv[2])
         version = sys.argv[3] if len(sys.argv) > 3 else "v3.0"
+        layout = sys.argv[4] if len(sys.argv) > 4 else "hwc"
         base.mkdir(parents=True, exist_ok=True)
-        fixture(base / "source", version)
+        fixture(base / "source", version, layout)
         print(json.dumps({"source": str(base / "source")}))
+    elif mode == "verify-pretrimmed":
+        base = Path(sys.argv[2])
+        version = sys.argv[3] if len(sys.argv) > 3 else "v3.0"
+        layout = sys.argv[4] if len(sys.argv) > 4 else "hwc"
+        base.mkdir(parents=True, exist_ok=True)
+        scenario(base, version, layout)
+        spec = {
+            "mode": "verify-pretrimmed",
+            "dataset": str(base / "output"),
+            "version": version,
+            "fps": float(FPS),
+            "plans": [
+                {
+                    "episode_index": episode,
+                    "frames": FRAMES,
+                    "output_frames": 4,
+                    "ranges": [[2, 6]],
+                }
+                for episode in range(EPISODES)
+            ],
+        }
+        print(json.dumps(verify_pretrimmed(spec), ensure_ascii=False, default=list))
     elif mode == "inspect":
         print(json.dumps(inspect(Path(sys.argv[2])), ensure_ascii=False, default=list))
     else:
         base = (
-            Path(mode)
-            if mode
-            else Path(tempfile.mkdtemp(prefix="pipeline-trim-test-"))
+            Path(mode) if mode else Path(tempfile.mkdtemp(prefix="pipeline-trim-test-"))
         )
         version = sys.argv[2] if len(sys.argv) > 2 else "v3.0"
         base.mkdir(parents=True, exist_ok=True)
-        print(
-            json.dumps(scenario(base, version), ensure_ascii=False, default=list)
-        )
+        print(json.dumps(scenario(base, version), ensure_ascii=False, default=list))

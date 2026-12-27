@@ -17,7 +17,6 @@ from fastapi.responses import JSONResponse
 
 from pipeline.shared.core import DomainError, Store, executable_path
 from pipeline.shared.security import authorization_headers, install_security
-from pipeline.shared.web import themed_html
 
 from .datasets import dataset_for_job
 from .instruction_review import (
@@ -27,6 +26,7 @@ from .instruction_review import (
 )
 from .subtask_review import DraftRequest, RevisionExportRequest
 from .task_annotations import TemplateRequest
+from .viewer_builtin import viewer_index_available
 from .viewer_data import PreviewRegistry
 from .viewer_gateway import (
     SERVICE_KEY,
@@ -34,7 +34,9 @@ from .viewer_gateway import (
     ManualTrimRequest,
     RecycleSelection,
     ViewerTransport,
+    builtin_enabled,
     public_viewer_origin,
+    viewer_mode,
 )
 
 
@@ -53,7 +55,12 @@ class ViewerManager:
         self.process = None
         self.log = None
         self.lock = threading.RLock()
-        self.registry = PreviewRegistry(store, settings.viewer_ttl)
+        self.registry = PreviewRegistry(
+            store,
+            settings.viewer_ttl,
+            stream_limit=settings.viewer_stream_limit,
+            stream_buffer=settings.viewer_stream_buffer,
+        )
 
     # ------------------------------------------------------------ lifecycle
     def _ports_busy(self):
@@ -139,6 +146,8 @@ class ViewerManager:
     def recover(self):
         """Reap any Visualizer a previous server process left behind."""
 
+        if viewer_mode(self.settings) != "legacy":
+            return
         service = self._service()
         if service is None:
             return
@@ -155,6 +164,13 @@ class ViewerManager:
     def ensure_service(self):
         """Start the Visualizer if it is not already running."""
 
+        mode = viewer_mode(self.settings)
+        if mode == "builtin":
+            if not viewer_index_available():
+                raise DomainError("内置预览前端资源缺失，请重新构建发布包")
+            return {"state": "READY", "job_id": None, "url": "", "expires_at": None}
+        if mode == "disabled":
+            raise DomainError("预览功能已禁用", 503)
         with self.lock:
             if self.process and self.process.poll() is None:
                 return self._service()
@@ -206,6 +222,9 @@ class ViewerManager:
     def autostart(self):
         """Bring the always-on Visualizer up; record why if it cannot start."""
 
+        if viewer_mode(self.settings) != "legacy":
+            self.registry.prune()
+            return
         with self.lock:
             try:
                 self.ensure_service()
@@ -217,6 +236,9 @@ class ViewerManager:
     def poll(self):
         """Mark the service READY, restart it if it died, and prune old links."""
 
+        if viewer_mode(self.settings) != "legacy":
+            self.registry.prune()
+            return
         with self.lock:
             self.registry.prune()
             service = self._service()
@@ -256,6 +278,11 @@ class ViewerManager:
     def stop(self):
         """Stop the Visualizer. Never depends on readable state, so shutdown is safe."""
 
+        mode = viewer_mode(self.settings)
+        if mode == "builtin":
+            return {"state": "READY"}
+        if mode == "disabled":
+            return {"state": "DISABLED"}
         with self.lock:
             if self.process and self.process.poll() is None:
                 self._kill_group(self.process.pid)
@@ -281,6 +308,12 @@ class ViewerManager:
         """Register ``job``'s dataset and return the link that shows it."""
 
         data = dataset_for_job(self.settings, job)
+        if builtin_enabled(self.settings):
+            if not (data / "meta/info.json").is_file():
+                raise DomainError(
+                    "数据集缺少 meta/info.json，无法预览；请检查存储挂载或重新转换",
+                    409,
+                )
         service = self.ensure_service()
         row = self.registry.register(job["id"], data)
         return self._describe(row, service)
@@ -299,6 +332,22 @@ class ViewerManager:
         }
 
     def status(self):
+        mode = viewer_mode(self.settings)
+        if mode == "builtin":
+            service = {"state": "READY", "error": None}
+            return {
+                "state": service["state"],
+                "error": None,
+                "previews": [
+                    self._describe(row, service) for row in self.registry.active()
+                ],
+            }
+        if mode == "disabled":
+            return {
+                "state": "DISABLED",
+                "error": "预览功能已禁用",
+                "previews": [],
+            }
         service = self._service() or {"state": "STOPPED"}
         return {
             "state": service.get("state", "STOPPED"),
@@ -311,17 +360,51 @@ class ViewerManager:
 
 def create_gateway(settings):
     settings.role = "viewer"
-    store = Store(settings.root / "state", legacy_name="server.sqlite")
-    registry = PreviewRegistry(store, settings.viewer_ttl)
+    database_engine = None
+    if settings.state_backend == "postgres":
+        from .postgres.database import make_engine, make_session_factory
+        from .postgres.store import PostgresStore
+
+        database_engine = make_engine(settings)
+        store = PostgresStore(
+            settings, make_session_factory(database_engine)
+        )
+    else:
+        store = Store(settings.root / "state", legacy_name="server.sqlite")
+    registry = PreviewRegistry(
+        store,
+        settings.viewer_ttl,
+        stream_limit=settings.viewer_stream_limit,
+        stream_buffer=settings.viewer_stream_buffer,
+    )
     transport = ViewerTransport(settings, store, registry)
 
     @asynccontextmanager
     async def lifespan(_app):
+        receipt_task = None
+        if getattr(store, "backend", "json") == "postgres":
+            async def receipt_loop():
+                while True:
+                    try:
+                        await asyncio.to_thread(transport.recycle.poll_receipts)
+                    except Exception:
+                        pass
+                    await asyncio.sleep(2)
+
+            receipt_task = asyncio.create_task(receipt_loop())
         try:
             yield
         finally:
+            if receipt_task is not None:
+                receipt_task.cancel()
+                try:
+                    await receipt_task
+                except asyncio.CancelledError:
+                    pass
             await asyncio.to_thread(transport.close)
             await asyncio.to_thread(_app.state.annotation_media.close)
+            if database_engine is not None:
+                database_engine.dispose()
 
     app = FastAPI(title="LeRobot Viewer Gateway", lifespan=lifespan)
     app.state.viewer_transport = transport
@@ -554,7 +637,13 @@ def create_gateway(settings):
             "QUARANTINED",
         }:
             raise DomainError("裁剪尚未完成，暂时无法预览", 409)
-        url = settings.server_url.rstrip("/") + f"/api/jobs/{job_id}/viewer"
+        target_job_id = (
+            payload.get("source_job_id") if payload.get("in_place") else job_id
+        )
+        url = (
+            settings.server_url.rstrip("/")
+            + f"/api/jobs/{target_job_id}/viewer"
+        )
         try:
             async with httpx.AsyncClient(trust_env=False) as client:
                 response = await client.post(

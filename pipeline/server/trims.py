@@ -28,6 +28,7 @@ from pipeline.shared.core import DomainError, atomic_json, digest, executable_pa
 from pipeline.shared.identity import Principal, public_execution_record
 
 from . import static_intervals
+from .conversion_trim import MODE_STATIC, MODE_STATIONARY, summarize_plans
 from .datasets import DATA_READY_STATES, TARGET_FORMATS, dataset_for_job
 from .merges import source_snapshot
 from .quality import DOCTOR_CHECK_IDS, doctor_gate
@@ -111,6 +112,14 @@ class TrimRunner:
             time.sleep(2 * (attempt + 1))
         return code, output, err
 
+    def _record_video_metrics(self, path: Path) -> None:
+        report = getattr(self.runner, "_performance_report", None)
+        if report is None:
+            return
+        value = _read_json(path)
+        if value:
+            report["video_trim"] = value
+
     def provider_policy(self, job, hook: str = "stationary_trim_policy") -> dict:
         """Trusted Provider configuration; absence means "use dataset units"."""
 
@@ -119,6 +128,10 @@ class TrimRunner:
             provider = self.runner.catalog.provider(runtime)
         except (DomainError, KeyError, TypeError, ValueError):
             return {}
+        return self.provider_policy_for(provider, runtime.profile, hook)
+
+    @staticmethod
+    def provider_policy_for(provider, profile: dict, hook: str) -> dict:
         getter = getattr(provider, hook, None)
         if not callable(getter):
             # Providers that only declare the boundary hook still describe
@@ -127,10 +140,10 @@ class TrimRunner:
             if hook == "stationary_interval_policy":
                 from .providers.base import configured_interval_policy
 
-                return configured_interval_policy(runtime.profile)
+                return configured_interval_policy(profile)
             return {}
         try:
-            value = getter(runtime.profile)
+            value = getter(profile)
         except (DomainError, TypeError, ValueError, AttributeError):
             return {}
         return value if isinstance(value, dict) else {}
@@ -143,6 +156,12 @@ class TrimRunner:
 
     def _policy(self, job, info: dict, overrides: dict | None = None) -> dict:
         base = normalize_policy(self.provider_policy(job))
+        return self._resolved_policy(base, info, overrides)
+
+    @staticmethod
+    def _resolved_policy(
+        base: dict, info: dict, overrides: dict | None = None
+    ) -> dict:
         overrides = dict(overrides or {})
         scale = overrides.pop("threshold_scale", None)
         applied = {**base}
@@ -163,6 +182,50 @@ class TrimRunner:
                 for value in resolved["thresholds"]
             ]
         return resolved
+
+    def conversion_policy_for(
+        self,
+        provider,
+        profile: dict,
+        info: dict,
+        *,
+        trim_idle_frames: bool,
+        trim_static_intervals: bool,
+    ) -> tuple[str, dict] | None:
+        """Resolve the trusted pre-encode policy before a job record exists."""
+
+        if trim_idle_frames == trim_static_intervals:
+            return None
+        if trim_idle_frames:
+            policy = normalize_policy(
+                self.provider_policy_for(
+                    provider, profile, "stationary_trim_policy"
+                )
+            )
+            return (
+                MODE_STATIONARY,
+                self._resolved_policy(
+                    policy, info, overrides={"remove_fully_static": False}
+                ),
+            )
+        policy = static_intervals.normalize_policy(
+            self.provider_policy_for(
+                provider, profile, "stationary_interval_policy"
+            )
+        )
+        return MODE_STATIC, self._resolved_policy(policy, info)
+
+    def conversion_policy(self, job, info: dict) -> tuple[str, dict] | None:
+        """Resolve the same policy for an existing conversion job."""
+
+        if job.get("trim_idle_frames"):
+            return (
+                MODE_STATIONARY,
+                self._policy(job, info, overrides={"remove_fully_static": False}),
+            )
+        if job.get("trim_static_intervals"):
+            return MODE_STATIC, self._interval_policy(job, info)
+        return None
 
     def query_policy(self, job_id: str) -> dict:
         """Capabilities and defaults the page shows before a preview exists."""
@@ -299,8 +362,10 @@ class TrimRunner:
                     "plan_digest",
                 )
             }
-            for row in self.store.all("trim_preview")
-            if job_id is None or row.get("job_id") == job_id
+            for row in self.store.query_records(
+                "trim_preview",
+                equals={"job_id": job_id} if job_id is not None else None,
+            )
         ]
         rows.sort(key=lambda row: float(row.get("created_at") or 0), reverse=True)
         return rows
@@ -361,9 +426,14 @@ class TrimRunner:
                     ),
                 }
             )
-            for row in self.store.all("trim_preview"):
-                if row.get("key") == key and row["state"] in {"QUEUED", "RUNNING", "COMPLETED"}:
-                    return row
+            existing = self.store.query_records(
+                "trim_preview",
+                equals={"key": key},
+                states={"QUEUED", "RUNNING", "COMPLETED"},
+                limit=1,
+            )
+            if existing:
+                return existing[0]
             row = {
                 "id": str(uuid.uuid4()),
                 "key": key,
@@ -393,15 +463,28 @@ class TrimRunner:
             return row
 
     def tick(self) -> bool:
-        queued = [row for row in self.store.all("trim_preview") if row["state"] == "QUEUED"]
+        if hasattr(self.store, "claim_work"):
+            claimed = self.store.claim_work(
+                "trim_preview", running_updates={"started_at": now()}
+            )
+            if claimed is None:
+                return False
+            row, attempt_id = claimed
+            with self.store.bind_attempt(attempt_id):
+                try:
+                    self._run_preview(row)
+                finally:
+                    self.store.finish_attempt(attempt_id)
+            return True
+        queued = self.store.query_records("trim_preview", states={"QUEUED"})
         if queued:
             self._run_preview(queued[-1])
             return True
         return False
 
     def recover(self) -> None:
-        for row in self.store.all("trim_preview"):
-            if row["state"] == "RUNNING":
+        for row in self.store.query_records("trim_preview", states={"RUNNING"}):
+            if not hasattr(self.store, "claim_work"):
                 row.update(
                     state="INTERRUPTED",
                     stage="首尾静止帧检测已中断",
@@ -509,6 +592,233 @@ class TrimRunner:
             )
 
     # ------------------------------------------------- conversion integration
+    def _write_conversion_lineage(
+        self,
+        dataset: Path,
+        work: Path,
+        lineage: dict,
+        lineage_name: str,
+        work_name: str,
+    ) -> None:
+        dataset_path = dataset / "meta" / lineage_name
+        work_path = work / work_name
+        atomic_json(dataset_path, lineage)
+        atomic_json(work_path, lineage)
+        share_data_path(dataset_path)
+        share_data_path(work_path)
+
+    def finalize_pretrimmed(
+        self,
+        job,
+        work: Path,
+        allocation: str | None,
+        info: dict,
+        plans: list[dict],
+        execution: dict,
+    ) -> dict:
+        """Verify and record a dataset already trimmed before its first encode.
+
+        No frame table or video is rewritten here. The conversion already
+        emitted exactly the retained rows and frames, so this step checks the
+        finished dataset against the accepted plans and writes lineage.
+        """
+
+        mode = execution.get("mode")
+        if mode not in {MODE_STATIONARY, MODE_STATIC}:
+            raise DomainError("不支持的转换前置裁剪模式")
+        if not isinstance(plans, list) or not plans:
+            raise DomainError("前置裁剪缺少已验收的 Episode 计划")
+        ordered = sorted(
+            plans, key=lambda plan: int(plan.get("episode_index", -1))
+        )
+        if [plan.get("episode_index") for plan in ordered] != list(
+            range(len(ordered))
+        ):
+            raise DomainError("前置裁剪计划的 Episode 编号不连续")
+
+        source_episodes = len(ordered)
+        source_frames = 0
+        expected_frames = 0
+        for plan in ordered:
+            frames = plan.get("frames")
+            output_frames = plan.get("output_frames")
+            if (
+                type(frames) is not int
+                or frames < 1
+                or type(output_frames) is not int
+                or output_frames < 1
+                or output_frames > frames
+            ):
+                raise DomainError("前置裁剪计划的帧数无效")
+            source_frames += frames
+            expected_frames += output_frames
+        version = info.get("codebase_version")
+        if version not in {"v2.1", "v3.0"}:
+            raise DomainError("转换结果格式不受支持")
+        fps = info.get("fps")
+        if isinstance(fps, bool) or not isinstance(fps, (int, float)) or fps <= 0:
+            raise DomainError("转换结果 FPS 无效")
+        if (
+            info.get("total_episodes") != source_episodes
+            or info.get("total_frames") != expected_frames
+        ):
+            raise DomainError("转换结果的 Episode / 帧数与前置裁剪计划不一致")
+
+        summary = summarize_plans(mode, ordered, float(fps))
+        if (
+            summary.get("frames") != source_frames
+            or summary.get("frames_kept") != expected_frames
+        ):
+            raise DomainError("前置裁剪汇总与已验收计划不一致")
+        if mode == MODE_STATIONARY:
+            if int(summary.get("episodes_removed") or 0):
+                raise DomainError("转换内的首尾裁剪不允许删除整段 Episode")
+        elif int(summary.get("output_episodes") or 0) != source_episodes:
+            raise DomainError("转换内的静止帧裁剪不允许删除整段 Episode")
+
+        policy = execution.get("policy") or {}
+        mapping = {
+            str(plan["episode_index"]): plan["episode_index"]
+            for plan in ordered
+        }
+        details = [
+            {
+                "episode_index": plan["episode_index"],
+                "source_episode_index": plan["episode_index"],
+                "keep_ranges": [
+                    [int(start), int(stop)] for start, stop in plan["ranges"]
+                ],
+                "length": plan["output_frames"],
+                "source_length": plan["frames"],
+                "removed_frames": plan["frames"] - plan["output_frames"],
+            }
+            for plan in ordered
+        ]
+        removed = int(summary.get("frames_removed") or 0)
+        dataset = work / "dataset"
+        if removed:
+            info_path = dataset / "meta/info.json"
+            revised = json.loads(info_path.read_text(encoding="utf-8"))
+            revised["bodypipeline_revision"] = str(time.time_ns())
+            atomic_json(info_path, revised)
+            share_data_path(info_path)
+            info = revised
+
+        _, python = self._tool()
+        verify_dir = work / "pretrim-verify"
+        verify_dir.mkdir(parents=True, exist_ok=True)
+        spec_path = verify_dir / "verify-spec.json"
+        atomic_json(
+            spec_path,
+            {
+                "mode": "verify-pretrimmed",
+                "dataset": str(dataset),
+                "version": version,
+                "fps": float(fps),
+                "plans": [
+                    {
+                        "episode_index": plan["episode_index"],
+                        "frames": plan["frames"],
+                        "output_frames": plan["output_frames"],
+                        "ranges": plan["ranges"],
+                    }
+                    for plan in ordered
+                ],
+            },
+        )
+        share_data_tree(verify_dir)
+        self.runner.save(job, stage="验证前置裁剪后的数据集")
+        with self.runner._measure_stage("deep_validate"):
+            code, output, err = self._detect_command(
+                job,
+                [
+                    python,
+                    str(Path(__file__).with_name("trim_worker.py")),
+                    str(spec_path),
+                ],
+                work,
+                "verify-pretrimmed",
+                allocation,
+            )
+        if code:
+            raise DomainError(
+                "前置裁剪成品校验失败："
+                + err.read_text(errors="replace")[-2000:]
+            )
+        try:
+            verified = json.loads(output.read_text())
+        except (OSError, ValueError) as exc:
+            raise DomainError("前置裁剪成品校验未生成有效 JSON") from exc
+        if (
+            not isinstance(verified, dict)
+            or verified.get("validated") is not True
+            or verified.get("deep_validated") is not True
+            or verified.get("version") != version
+            or verified.get("episodes") != source_episodes
+            or verified.get("frames") != expected_frames
+        ):
+            raise DomainError("前置裁剪成品校验结果与任务快照不一致")
+
+        report = None
+        if removed:
+            report = {
+                "validated": True,
+                "version": version,
+                "episodes": source_episodes,
+                "source_episodes": source_episodes,
+                "frames": expected_frames,
+                "frames_before": source_frames,
+                "frames_removed": source_frames - expected_frames,
+                "mapping": mapping,
+                "episodes_detail": details,
+            }
+        if mode == MODE_STATIONARY:
+            lineage_name = "bodypipeline-stationary-trim.json"
+            work_name = "trim-lineage.json"
+            operation = "stationary_trim"
+            algorithm = ALGORITHM
+            lineage_mapping = mapping
+        else:
+            lineage_name = "bodypipeline-static-intervals.json"
+            work_name = "trim-intervals-lineage.json"
+            operation = "static_interval_trim"
+            algorithm = static_intervals.ALGORITHM
+            lineage_mapping = mapping if removed else None
+        lineage = {
+            "operation": operation,
+            "entry": "conversion",
+            "job_id": job["id"],
+            "dataset_name": job.get("dataset_name"),
+            "source_format": info.get("codebase_version"),
+            "target_format": job.get("target_format"),
+            "algorithm": algorithm,
+            "policy": policy,
+            "summary": summary,
+            "mapping": lineage_mapping,
+            "episodes": (
+                details
+                if removed
+                else [
+                    {**plan["row"], "episode_index": plan["episode_index"]}
+                    for plan in ordered
+                ]
+            ),
+            "letools": self.settings.letools_bin,
+        }
+        self._write_conversion_lineage(
+            dataset, work, lineage, lineage_name, work_name
+        )
+        return {
+            "episodes": source_episodes,
+            "frames": expected_frames,
+            "summary": summary,
+            "report": report,
+            "policy": policy,
+            "mode": mode,
+            "verified": True,
+            "verify": verified,
+        }
+
     def apply_to_conversion(
         self, job, work: Path, allocation: str | None, info: dict
     ) -> dict:
@@ -525,9 +835,10 @@ class TrimRunner:
 
         _, python = self._tool()
         dataset = work / "dataset"
-        policy = self._policy(
-            job, info, overrides={"remove_fully_static": False}
-        )
+        resolved = self.conversion_policy(job, info)
+        if resolved is None or resolved[0] != MODE_STATIONARY:
+            raise DomainError("当前任务不是首尾静止帧转换裁剪")
+        policy = resolved[1]
         preview_dir = work / "trim-conversion"
         preview_dir.mkdir(parents=True, exist_ok=True)
         detect_spec = preview_dir / "detect-spec.json"
@@ -591,14 +902,13 @@ class TrimRunner:
                 "episodes": plan["episodes"],
                 "letools": self.settings.letools_bin,
             }
-            atomic_json(
-                dataset / "meta/bodypipeline-stationary-trim.json", lineage
+            self._write_conversion_lineage(
+                dataset,
+                work,
+                lineage,
+                "bodypipeline-stationary-trim.json",
+                "trim-lineage.json",
             )
-            atomic_json(work / "trim-lineage.json", lineage)
-            # Nothing else was written: the converted tree was already shared
-            # after conversion. Only the two new JSON files need group access.
-            share_data_path(dataset / "meta/bodypipeline-stationary-trim.json")
-            share_data_path(work / "trim-lineage.json")
             return {
                 "episodes": int(source_episodes or 0),
                 "frames": int(info.get("total_frames") or 0),
@@ -611,6 +921,7 @@ class TrimRunner:
         if destination.exists():
             shutil.rmtree(destination)
         trim_spec = preview_dir / "trim-spec.json"
+        metrics_path = preview_dir / "video-metrics.json"
         atomic_json(
             trim_spec,
             {
@@ -620,6 +931,7 @@ class TrimRunner:
                 "fps": info.get("fps"),
                 "policy": policy,
                 "episodes": plan["episodes"],
+                "metrics_path": str(metrics_path),
             },
         )
         share_data_path(trim_spec)
@@ -646,6 +958,7 @@ class TrimRunner:
             or result.get("frames_before") != info.get("total_frames")
         ):
             raise DomainError("裁剪结果的 Episode / 帧数与检测计划不一致")
+        self._record_video_metrics(metrics_path)
 
         lineage = {
             "operation": "stationary_trim",
@@ -661,11 +974,16 @@ class TrimRunner:
             "episodes": result.get("episodes_detail"),
             "letools": self.settings.letools_bin,
         }
-        atomic_json(destination / "meta/bodypipeline-stationary-trim.json", lineage)
-        atomic_json(work / "trim-lineage.json", lineage)
+        self._write_conversion_lineage(
+            destination,
+            work,
+            lineage,
+            "bodypipeline-stationary-trim.json",
+            "trim-lineage.json",
+        )
         shutil.rmtree(dataset)
         os.replace(destination, dataset)
-        share_data_tree(work)
+        share_data_tree(dataset)
         return {
             "episodes": int(result["episodes"]),
             "frames": int(result["frames"]),
@@ -690,7 +1008,10 @@ class TrimRunner:
 
         _, python = self._tool()
         dataset = work / "dataset"
-        policy = self._interval_policy(job, info)
+        resolved = self.conversion_policy(job, info)
+        if resolved is None or resolved[0] != MODE_STATIC:
+            raise DomainError("当前任务不是静止帧区间转换裁剪")
+        policy = resolved[1]
         preview_dir = work / "trim-intervals"
         preview_dir.mkdir(parents=True, exist_ok=True)
         detect_spec = preview_dir / "detect-spec.json"
@@ -759,9 +1080,13 @@ class TrimRunner:
         if not removed:
             # Nothing to rewrite. Keep the converted dataset untouched and
             # record that detection ran, so a later audit can see the outcome.
-            atomic_json(dataset / "meta/bodypipeline-static-intervals.json", lineage)
-            atomic_json(work / "trim-intervals-lineage.json", lineage)
-            share_data_tree(work)
+            self._write_conversion_lineage(
+                dataset,
+                work,
+                lineage,
+                "bodypipeline-static-intervals.json",
+                "trim-intervals-lineage.json",
+            )
             return {
                 "episodes": int(source_episodes or 0),
                 "frames": int(info.get("total_frames") or 0),
@@ -774,6 +1099,7 @@ class TrimRunner:
         if destination.exists():
             shutil.rmtree(destination)
         trim_spec = preview_dir / "trim-spec.json"
+        metrics_path = preview_dir / "video-metrics.json"
         atomic_json(
             trim_spec,
             {
@@ -783,6 +1109,7 @@ class TrimRunner:
                 "fps": info.get("fps"),
                 "policy": policy,
                 "episodes": plan["episodes"],
+                "metrics_path": str(metrics_path),
             },
         )
         share_data_path(trim_spec)
@@ -809,13 +1136,19 @@ class TrimRunner:
             or result.get("frames_before") != info.get("total_frames")
         ):
             raise DomainError("静止帧裁剪的 Episode / 帧数与检测计划不一致")
+        self._record_video_metrics(metrics_path)
 
         lineage.update(mapping=result.get("mapping"), episodes=result.get("episodes_detail"))
-        atomic_json(destination / "meta/bodypipeline-static-intervals.json", lineage)
-        atomic_json(work / "trim-intervals-lineage.json", lineage)
+        self._write_conversion_lineage(
+            destination,
+            work,
+            lineage,
+            "bodypipeline-static-intervals.json",
+            "trim-intervals-lineage.json",
+        )
         shutil.rmtree(dataset)
         os.replace(destination, dataset)
-        share_data_tree(work)
+        share_data_tree(dataset)
         return {
             "episodes": int(result["episodes"]),
             "frames": int(result["frames"]),
@@ -982,9 +1315,14 @@ class TrimRunner:
                     "submitted_by": submitter,
                 }
             )
-            for row in self.store.all("job"):
-                if row.get("key") == key and row["state"] not in DEDUP_STATES:
-                    return row
+            existing = self.store.query_records(
+                "job",
+                equals={"key": key},
+                exclude_states=DEDUP_STATES,
+                limit=1,
+            )
+            if existing:
+                return existing[0]
             removed = uniform_preview["frames_removed"] if uniform_preview else sum(stop - start for start, stop in ranges)
             job = {
                 "id": str(uuid.uuid4()),
@@ -1037,9 +1375,7 @@ class TrimRunner:
 
     def _instruction_apply_blocker(self, source_path: Path) -> None:
         target = source_path.resolve()
-        for row in self.store.all("instruction_apply"):
-            if row.get("state") not in ACTIVE:
-                continue
+        for row in self.store.query_records("instruction_apply", states=ACTIVE):
             raw = row.get("dataset_path")
             if not raw:
                 continue
@@ -1107,9 +1443,14 @@ class TrimRunner:
                     ),
                 }
             )
-            for row in self.store.all("job"):
-                if row.get("key") == key and row["state"] not in DEDUP_STATES:
-                    return row
+            existing = self.store.query_records(
+                "job",
+                equals={"key": key},
+                exclude_states=DEDUP_STATES,
+                limit=1,
+            )
+            if existing:
+                return existing[0]
             job = {
                 "id": str(uuid.uuid4()),
                 "key": key,
@@ -1356,6 +1697,9 @@ class TrimRunner:
         row.pop("doctor_report", None)
         row.pop("quality_gate", None)
         self.store.put("job", source_job_id, row)
+        registry = getattr(self.runner, "preview_registry", None)
+        if registry is not None:
+            registry.refresh(source_job_id, dataset)
 
     @staticmethod
     def _snapshot_matches(left: dict, right: dict) -> bool:

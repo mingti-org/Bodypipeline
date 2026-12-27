@@ -958,7 +958,6 @@
 .annotation-nav-row-tools {
   display: flex;
   align-items: center;
-  align-self: start;
   gap: 3px;
 }
 .annotation-nav-row-tools button {

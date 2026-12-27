@@ -13,12 +13,53 @@ import time
 import uuid
 from pathlib import Path
 
-from pipeline.shared.core import DomainError, Store, confined, executable_path
+from pipeline.shared.core import (
+    DomainError,
+    Store,
+    atomic_json,
+    confined,
+    executable_path,
+)
 
 from .datasets import _dataset_roots
 
 DATASET_READ_LOCK_TIMEOUT_SECONDS = 1.0
 DATASET_LOCK_RETRY_SECONDS = 0.01
+OPERATION_STATE_RANK = {
+    "": 0,
+    "pending": 1,
+    "intended": 1,
+    "submitted": 2,
+    "running": 2,
+    "reconciling": 2,
+    "completed": 3,
+    "failed": 3,
+    "cancelled": 3,
+}
+
+
+def _operation_state_rank(row):
+    operation = row.get("operation") if isinstance(row, dict) else None
+    state = operation.get("state") if isinstance(operation, dict) else ""
+    return OPERATION_STATE_RANK.get(str(state or "").strip().lower(), 2)
+
+
+def _receipt_advances(current, incoming):
+    current_rank = _operation_state_rank(current)
+    if current_rank >= 3:
+        return False
+    incoming_rank = _operation_state_rank(incoming)
+    if incoming_rank < current_rank:
+        return False
+    current_revision = current.get("revision")
+    incoming_revision = incoming.get("revision")
+    if (
+        type(current_revision) is int
+        and type(incoming_revision) is int
+        and incoming_revision < current_revision
+    ):
+        return False
+    return True
 
 
 def record_cleanup(row):
@@ -54,8 +95,18 @@ def _dataset_file_lock(
     wait_seconds: float | None = 0.0,
 ):
     directory = store.path / "recycle-locks"
-    directory.mkdir(exist_ok=True)
-    with (directory / f"{key}.lock").open("a") as lock:
+    path = directory / f"{key}.lock"
+    if getattr(store, "read_only", False):
+        try:
+            handle = path.open("r")
+        except FileNotFoundError:
+            yield
+            return
+        operation = fcntl.LOCK_SH
+    else:
+        directory.mkdir(exist_ok=True)
+        handle = path.open("a")
+    with handle as lock:
         deadline = (
             time.monotonic() + max(0.0, wait_seconds)
             if wait_seconds is not None
@@ -104,6 +155,102 @@ class RecycleBin:
     def __init__(self, settings, store, registry):
         self.settings, self.store, self.registry = settings, store, registry
 
+    @property
+    def receipt_dir(self):
+        return self.settings.root / "reports" / "recycle-receipts"
+
+    def _receipt_path(self, operation_id):
+        return self.receipt_dir / f"{operation_id}.json"
+
+    def poll_receipts(self, *, key=None):
+        """Apply worker receipts without giving workers database credentials."""
+        if getattr(self.store, "backend", "json") != "postgres":
+            return 0
+        directory = self.receipt_dir
+        if not directory.is_dir():
+            return 0
+        applied = 0
+        for path in sorted(directory.glob("*.json")):
+            try:
+                envelope = json.loads(path.read_text(encoding="utf-8"))
+                kind = envelope["kind"]
+                record_key = envelope["key"]
+                incoming = envelope["record"]
+                if key is not None and record_key != key:
+                    continue
+                if kind != "recycle":
+                    raise ValueError("unexpected receipt kind")
+                current = self.store.get("recycle", record_key)
+                if (
+                    current.get("operation", {}) or {}
+                ).get("id") != path.stem:
+                    path.unlink(missing_ok=True)
+                    continue
+                if incoming.get("id") != record_key or (
+                    incoming.get("operation", {}) or {}
+                ).get("id") != path.stem:
+                    raise ValueError("receipt identity mismatch")
+                if not _receipt_advances(current, incoming):
+                    path.unlink(missing_ok=True)
+                    continue
+                changed_receipt = incoming != current
+                if changed_receipt:
+                    self.store.put("recycle", record_key, incoming)
+                    applied += 1
+                state = (incoming.get("operation") or {}).get("state")
+                if state in {"completed", "failed"}:
+                    path.unlink(missing_ok=True)
+            except (OSError, ValueError, KeyError, DomainError):
+                # A malformed or half-written receipt must not take down the
+                # workbench.  Keep it for operator inspection and retry later.
+                continue
+        return applied
+
+    def _put_record(self, key, row, *, audit=None):
+        if audit is not None and getattr(self.store, "backend", "") == "postgres":
+            self.store.put("recycle", key, row, audit=audit)
+        else:
+            self.store.put("recycle", key, row)
+
+    def _audit_request(
+        self,
+        event,
+        key,
+        *,
+        action,
+        episodes,
+        revision,
+        operation_id=None,
+        principal=None,
+    ):
+        if getattr(self.store, "backend", "") != "postgres":
+            return None
+        username = getattr(principal, "username", None) if principal else None
+        auth_method = (
+            getattr(principal, "auth_method", None) if principal else None
+        )
+        uid = getattr(principal, "uid", None) if principal else None
+        is_admin = getattr(principal, "is_admin", None) if principal else None
+        return {
+            "event": event,
+            "subject": key,
+            "operation_id": operation_id,
+            "record_kind": "recycle",
+            "record_id": key,
+            "actor_reference": username,
+            "permission_reference": "recycle.change",
+            "principal_reference": username,
+            "allowed": True,
+            "payload": {
+                "action": action,
+                "episodes": episodes,
+                "revision": revision,
+                "auth_method": auth_method,
+                "uid": uid,
+                "is_admin": is_admin,
+            },
+        }
+
     def resolve(self, repo: str) -> tuple[str, Path]:
         preview = self.registry.lookup(repo)
         if preview is None:
@@ -151,6 +298,11 @@ class RecycleBin:
             raise DomainError(f"无法读取数据集元数据：{exc}", 409) from exc
 
     def _recover(self, row):
+        if self.settings.read_only:
+            return row
+        if getattr(self.store, "backend", "json") == "postgres":
+            if self.poll_receipts(key=row["id"]):
+                row = self.store.get("recycle", row["id"])
         op = row.get("operation") or {}
         # An older failed/pending operation may have replaced the last completed
         # operation before history existed. Do not call that dataset generation 0.
@@ -213,7 +365,24 @@ class RecycleBin:
             row = self._load(key, path)
         return self._public(row, path)
 
-    def change(self, repo, action, episodes, revision):
+    def assert_episode_writable(self, key, episode):
+        """Reject writes to trashed episodes or a dataset being purged."""
+
+        try:
+            row = self.store.get("recycle", key)
+        except DomainError as exc:
+            if exc.code == 404:
+                return
+            raise
+        operation = row.get("operation") or {}
+        if operation.get("state") in {"running", "pending"}:
+            raise DomainError("数据集正在永久清理，请等待完成后再编辑", 409)
+        if str(episode) in (row.get("entries") or {}):
+            raise DomainError(
+                f"Episode {episode} 已在回收站，恢复后才能编辑", 409
+            )
+
+    def change(self, repo, action, episodes, revision, *, principal=None):
         key, path = self.resolve(repo)
         with dataset_lock(self.store, key):
             # A whole-dataset deletion may revoke the preview after resolve but
@@ -264,34 +433,57 @@ class RecycleBin:
                     "pid": None,
                 }
                 row["revision"] += 1
-                self.store.put("recycle", key, row)
+                self._put_record(
+                    key,
+                    row,
+                    audit=self._audit_request(
+                        "recycle.purge.requested",
+                        key,
+                        action=action,
+                        episodes=episodes,
+                        revision=row["revision"],
+                        operation_id=op_id,
+                        principal=principal,
+                    ),
+                )
                 log = self.settings.root / "reports" / f"recycle-{op_id}.log"
                 log.parent.mkdir(exist_ok=True, parents=True)
                 try:
+                    receipt = None
+                    if getattr(self.store, "backend", "json") == "postgres":
+                        self.receipt_dir.mkdir(parents=True, exist_ok=True)
+                        receipt = self._receipt_path(op_id)
+                        atomic_json(
+                            receipt,
+                            {"kind": "recycle", "key": key, "record": row},
+                        )
                     with log.open("ab") as output:
+                        command = [
+                            str(python),
+                            "-m",
+                            "pipeline.server.recycle_worker",
+                            "--store",
+                            str(self.store.path),
+                            "--key",
+                            key,
+                            "--operation",
+                            op_id,
+                        ]
+                        if receipt is not None:
+                            command += ["--receipt", str(receipt)]
                         process = subprocess.Popen(
-                            [
-                                str(python),
-                                "-m",
-                                "pipeline.server.recycle_worker",
-                                "--store",
-                                str(self.store.path),
-                                "--key",
-                                key,
-                                "--operation",
-                                op_id,
-                            ],
+                            command,
                             env=self.settings.tool_environment(),
                             stdout=output,
                             stderr=output,
                             start_new_session=True,
                         )
                     row["operation"]["pid"] = process.pid
-                    self.store.put("recycle", key, row)
+                    self._put_record(key, row)
                     threading.Thread(target=process.wait, daemon=True).start()
                 except OSError as exc:
                     row["operation"].update(state="failed", error=str(exc))
-                    self.store.put("recycle", key, row)
+                    self._put_record(key, row)
                     raise DomainError("无法启动清理任务", 503) from exc
             else:
                 for ep in episodes:
@@ -302,5 +494,16 @@ class RecycleBin:
                     else:
                         row["entries"].pop(str(ep))
                 row["revision"] += 1
-                self.store.put("recycle", key, row)
+                self._put_record(
+                    key,
+                    row,
+                    audit=self._audit_request(
+                        f"recycle.{action}",
+                        key,
+                        action=action,
+                        episodes=episodes,
+                        revision=row["revision"],
+                        principal=principal,
+                    ),
+                )
         return self._public(row, path)

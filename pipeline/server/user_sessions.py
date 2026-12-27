@@ -53,7 +53,10 @@ class SlurmIdentityBroker:
         self.settings = settings
         raw = getattr(settings, "user_sessions", None)
         self.config = raw if isinstance(raw, dict) else {}
-        self.enabled = bool(self.config.get("enabled", False))
+        self.login_only = getattr(settings, "verify_browser", False)
+        self.enabled = bool(self.config.get("enabled", False)) and (
+            self.login_only or not getattr(settings, "read_only", False)
+        )
         self.login_nodes = tuple(
             str(value) for value in self.config.get("login_nodes", ["cluster-login.example"])
         )
@@ -80,6 +83,8 @@ class SlurmIdentityBroker:
         self._by_execution: dict[str, UserSession] = {}
 
     def _control_directory(self) -> Path:
+        if self.login_only:
+            return Path(tempfile.mkdtemp(prefix="verify-ssh-"))
         configured = str(self.config.get("control_dir") or "").strip()
         if configured:
             path = Path(configured).expanduser().resolve()
@@ -87,6 +92,8 @@ class SlurmIdentityBroker:
             runtime = os.environ.get("XDG_RUNTIME_DIR")
             base = Path(runtime) if runtime else Path(tempfile.gettempdir())
             path = base / f"bodypipeline-{os.getuid()}" / "ssh"
+        if getattr(self.settings, "read_only", False):
+            return path
         if len(str(path)) > 90:
             raise ValueError("user_sessions.control_dir 过长，OpenSSH socket 上限约 100 字符")
         try:
@@ -201,6 +208,8 @@ class SlurmIdentityBroker:
                 f"登录节点不匹配：请求 {login_node}，实际 {lines[1]}", 409
             )
 
+        if self.login_only:
+            self._exit_control(control_path, username, connect_host)
         session = UserSession(
             session_id=session_id,
             execution_id=execution_id,
@@ -214,7 +223,8 @@ class SlurmIdentityBroker:
         with self._lock:
             self._cleanup_locked()
             self._by_token[session_id] = session
-            self._by_execution[execution_id] = session
+            if not self.login_only:
+                self._by_execution[execution_id] = session
         return session
 
     @staticmethod
@@ -246,7 +256,7 @@ class SlurmIdentityBroker:
             session = self._by_token.pop(session_id, None)
             if session:
                 self._by_execution.pop(session.execution_id, None)
-        if session:
+        if session and not self.login_only:
             self._exit_control(
                 session.control_path,
                 session.username,
@@ -260,6 +270,9 @@ class SlurmIdentityBroker:
             )
             self._by_token.clear()
             self._by_execution.clear()
+        if self.login_only:
+            shutil.rmtree(self.control_dir, ignore_errors=True)
+            return
         for session in sessions:
             self._exit_control(
                 session.control_path,
@@ -280,6 +293,8 @@ class SlurmIdentityBroker:
         for session in expired:
             self._by_token.pop(session.session_id, None)
             self._by_execution.pop(session.execution_id, None)
+        if self.login_only:
+            return
         for session in expired:
             self._exit_control(
                 session.control_path,
@@ -295,6 +310,8 @@ class SlurmIdentityBroker:
         cwd=None,
         remote_env: dict | None = None,
     ) -> list[str]:
+        if self.login_only:
+            raise DomainError("只读浏览会话禁止执行命令", 403)
         active = self.session(session.session_id)
         if active is None or active.execution_id != session.execution_id:
             raise DomainError("H800 用户会话已失效，请重新登录", 401)

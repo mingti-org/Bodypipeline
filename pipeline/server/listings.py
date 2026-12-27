@@ -65,6 +65,23 @@ UPLOAD_LIST_FIELDS = frozenset(
         "batch_id",
     }
 )
+COLLECTION_UPLOAD_FIELDS = frozenset(
+    {
+        "id",
+        "state",
+        "runtime_id",
+        "robot_type",
+        "robot_id",
+        "capture_mode",
+        "created_at",
+        "total_bytes",
+        "file_count",
+        "import_path",
+        "source_kind",
+        "rollout_result",
+        "conversion_blockers",
+    }
+)
 
 
 def record_robot(row):
@@ -98,7 +115,13 @@ class RecordIndex:
         self.robot_versions = defaultdict(int)
         self.tokens = defaultdict(int)
         self.refreshed = {}
-        store.subscribe(self.changed)
+        self._subscribed = False
+
+    def _ensure_subscribed(self):
+        if self._subscribed:
+            return
+        self.store.subscribe(self.changed)
+        self._subscribed = True
 
     def changed(self, kind, identifier):
         # A state writer must never wait for a slow display scan.
@@ -109,6 +132,7 @@ class RecordIndex:
 
     def _sync(self, kind):
         timestamp = time.monotonic()
+        self._ensure_subscribed()
         with self.changes_lock:
             changed = self.dirty.pop(kind, set())
         if kind not in self.rows or timestamp - self.refreshed[kind] >= self.ttl:
@@ -601,8 +625,11 @@ class WorkbenchLists:
 
     def status(self, robot_type):
         jobs = self.index.select("job", robot_type, omit=JOB_SUMMARY_OMIT)
+        availability = {
+            row["id"]: self.dataset_available(row) for row in jobs
+        }
         result_jobs = [
-            row for row in jobs if ready(row) and self.dataset_available(row)
+            row for row in jobs if ready(row) and availability[row["id"]]
         ]
         uploads = self.index.select("upload", robot_type)
         visible_uploads = visible_collection_uploads(uploads)
@@ -633,7 +660,7 @@ class WorkbenchLists:
                         row["state"],
                         row.get("dataset_path"),
                         row.get("dataset_ready"),
-                        self.dataset_available(row),
+                        availability[row["id"]],
                     )
                     for row in jobs
                 ]

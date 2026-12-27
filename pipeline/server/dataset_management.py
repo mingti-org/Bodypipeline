@@ -71,7 +71,14 @@ class DatasetManager:
 
     def collections(self, uploads=None):
         rows = []
-        for row in self.store.all("upload") if uploads is None else uploads:
+        source = (
+            self.store.query_records(
+                "upload", exclude_states={"DELETED"}
+            )
+            if uploads is None
+            else uploads
+        )
+        for row in source:
             if row["state"] == "DELETED":
                 continue
             if not row.get("collection_id"):
@@ -154,9 +161,9 @@ class DatasetManager:
 
     def check_import(self, raw_path):
         path = Path(raw_path).expanduser().resolve()
-        for operation in self.store.all("dataset_deletion"):
-            if operation["state"] == "COMPLETED":
-                continue
+        for operation in self.store.query_records(
+            "dataset_deletion", exclude_states={"COMPLETED"}
+        ):
             if any(
                 overlaps(path, Path(t[field]))
                 for t in operation["targets"]
@@ -212,20 +219,36 @@ class DatasetManager:
             [path],
         )
 
-    def _snapshot(self):
+    def _snapshot(self, *, include_completed_deletions=True):
         # Read each state file once per management request, rather than once per
         # candidate. Resolve references once as well (shared storage can be slow).
+        jobs = self.store.query_records("job", exclude_states={"DELETED"})
+        known_jobs = {row["id"] for row in jobs}
+        for row in self.store.query_records(
+            "job", equals={"immutable_delivery": True}
+        ):
+            if row["id"] not in known_jobs:
+                jobs.append(row)
+                known_jobs.add(row["id"])
         snapshot = {
-            kind: self.store.all(kind)
-            for kind in (
-                "upload",
-                "job",
-                "check",
-                "analysis",
-                "annotation",
+            "upload": self.store.query_records(
+                "upload", exclude_states={"DELETED"}
+            ),
+            "job": jobs,
+            "check": self.store.query_records("check", states=ACTIVE),
+            "analysis": self.store.query_records("analysis", states=ACTIVE),
+            "annotation": self.store.query_records(
+                "annotation", states=ACTIVE
+            ),
+            "dataset_deletion": self.store.query_records(
                 "dataset_deletion",
-                "recycle",
-            )
+                **(
+                    {}
+                    if include_completed_deletions
+                    else {"exclude_states": {"COMPLETED"}}
+                ),
+            ),
+            "recycle": self.store.query_records("recycle"),
         }
         snapshot["reference_owners"] = {}
         snapshot["descendant_owners"] = {}
@@ -268,7 +291,11 @@ class DatasetManager:
     def _validate(self, records, paths, snapshot=None, context=None):
         from .datasets import require_mutable_dataset
 
-        snapshot = self._snapshot() if snapshot is None else snapshot
+        snapshot = (
+            self._snapshot(include_completed_deletions=False)
+            if snapshot is None
+            else snapshot
+        )
         for path in paths:
             require_mutable_dataset(self.settings, path, jobs=snapshot["job"])
         for kind, row in records:
@@ -534,7 +561,9 @@ class DatasetManager:
 
     def _revoke(self, operation):
         paths = [Path(t["path"]) for t in operation["targets"]]
-        for preview in self.store.all("preview"):
+        for preview in self.store.query_records(
+            "preview", number_gte={"expires_at": now()}
+        ):
             if any(
                 overlaps(path, Path(preview["dataset_path"]).resolve())
                 for path in paths
@@ -552,7 +581,14 @@ class DatasetManager:
             return operation
 
     def recover(self):
-        for operation in self.store.all("dataset_deletion"):
+        claim_mode = hasattr(self.store, "claim_work")
+        for operation in self.store.query_records(
+            "dataset_deletion", states={"QUEUED", "RUNNING", "FAILED"}
+        ):
+            if not claim_mode and operation["state"] in {"QUEUED", "RUNNING"}:
+                operation["state"] = "QUEUED"
+                operation["updated_at"] = now()
+                self.store.put("dataset_deletion", operation["id"], operation)
             if operation["state"] in {"QUEUED", "RUNNING", "FAILED"}:
                 self._mark(
                     operation,
@@ -561,14 +597,29 @@ class DatasetManager:
                 self._revoke(operation)
 
     def tick(self):
+        if hasattr(self.store, "claim_work"):
+            claimed = self.store.claim_work(
+                "dataset_deletion", running_updates={"started_at": now()}
+            )
+            if claimed is None:
+                return False
+            operation, attempt_id = claimed
+            with self.store.bind_attempt(attempt_id):
+                try:
+                    return self._run_deletion(operation)
+                finally:
+                    self.store.finish_attempt(attempt_id)
         pending = [
             r
-            for r in self.store.all("dataset_deletion")
-            if r["state"] in {"QUEUED", "RUNNING"}
+            for r in self.store.query_records(
+                "dataset_deletion", states={"QUEUED", "RUNNING"}
+            )
         ]
         if not pending:
             return False
-        operation = pending[-1]
+        return self._run_deletion(pending[-1])
+
+    def _run_deletion(self, operation):
         try:
             with ExitStack() as stack:
                 with self.runner.lock, self.ingest.lock:

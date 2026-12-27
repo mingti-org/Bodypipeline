@@ -1,7 +1,11 @@
 "use client";
 
 import Link from "next/link";
-import { EpisodeCode } from "@/components/episode-rating";
+import {
+  EpisodeCode,
+  EpisodeRatingBadge,
+  useEpisodeRatings,
+} from "@/components/episode-rating";
 import {
   SidebarResizeHandle,
   useSidebarResize,
@@ -43,6 +47,11 @@ interface SidebarProps {
   annotationMode?: boolean;
 }
 
+interface BatchSelection {
+  revision: number;
+  episodes: Set<number>;
+}
+
 function TrashIcon() {
   return (
     <svg
@@ -81,6 +90,7 @@ const Sidebar: React.FC<SidebarProps> = ({
   const { result: scores, retry: retryScores } = useEpisodeScores(
     datasetInfo.repoId,
   );
+  const ratings = useEpisodeRatings(datasetInfo.repoId);
   const scoreByEpisode = useMemo(
     () =>
       new Map(
@@ -97,6 +107,7 @@ const Sidebar: React.FC<SidebarProps> = ({
   const [busy, setBusy] = useState(false);
   const [notice, setNotice] = useState("");
   const [undo, setUndo] = useState<number | null>(null);
+  const [batch, setBatch] = useState<BatchSelection | null>(null);
   const api = `/api/recycle/${encodeURIComponent(datasetInfo.repoId.split("/")[1])}`;
 
   useEffect(() => {
@@ -154,37 +165,57 @@ const Sidebar: React.FC<SidebarProps> = ({
   const cleaning = ["pending", "running"].includes(
     recycle?.operation?.state || "",
   );
+  const canMutate = !!recycle && !busy && !cleaning;
+  const batchReady =
+    !!batch && batch.revision === recycle?.revision && canMutate;
 
-  async function changeEpisode(episode: number, action: "trash" | "restore") {
-    if (!recycle || busy || cleaning) return;
+  useEffect(() => {
+    if (batch && recycle && (batch.revision !== recycle.revision || cleaning)) {
+      setBatch(null);
+      setNotice("回收站列表已更新，请重新选择要删除的 Episode");
+    }
+  }, [batch, recycle, cleaning]);
+
+  async function changeEpisodes(
+    episodes: number[],
+    action: "trash" | "restore",
+    isBatch = false,
+  ) {
+    if (!canMutate || !episodes.length || !recycle) return;
     setBusy(true);
     try {
       const response = await fetch(`${api}/${action}`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
-          episodes: [episode],
+          episodes,
           revision: recycle.revision,
         }),
       });
       const result = await response.json();
       if (!response.ok) {
+        if (response.status === 409 && isBatch) setBatch(null);
         throw new Error(result.detail || "操作失败，请刷新重试");
       }
       setRecycle(result);
+      if (isBatch) setBatch(null);
+      const label =
+        episodes.length === 1
+          ? `Episode ${episodes[0]}`
+          : `${episodes.length} 个 Episode`;
       setNotice(
         action === "trash"
-          ? `Episode ${episode} 已放入回收站`
-          : `Episode ${episode} 已恢复`,
+          ? `${label} 已放入回收站`
+          : `${label} 已恢复`,
       );
-      setUndo(action === "trash" ? episode : null);
-      if (action === "trash" && episode === episodeId) {
+      setUndo(action === "trash" && episodes.length === 1 ? episodes[0] : null);
+      if (action === "trash" && episodes.includes(episodeId)) {
         const removed = new Set<number>(
           result.entries.map((entry: { episode: number }) => entry.episode),
         );
         const next =
           Array.from({ length: datasetInfo.total_episodes }, (_, i) => i).find(
-            (i) => !removed.has(i) && i > episode,
+            (i) => !removed.has(i) && i > episodeId,
           ) ??
           Array.from({ length: datasetInfo.total_episodes }, (_, i) => i).find(
             (i) => !removed.has(i),
@@ -209,6 +240,21 @@ const Sidebar: React.FC<SidebarProps> = ({
         : [...flagged].sort((a, b) => a - b);
     return episodes.filter((episode) => !trashed.has(episode));
   }, [paginatedEpisodes, showFlaggedOnly, flagged, count, trashed]);
+  const allVisibleSelected =
+    displayEpisodes.length > 0 &&
+    displayEpisodes.every((episode) => batch?.episodes.has(episode));
+  const selectEpisodes = (episodes: number[], checked: boolean) => {
+    if (!batchReady) return;
+    setBatch((previous) => {
+      if (!previous) return previous;
+      const selected = new Set(previous.episodes);
+      for (const episode of episodes) {
+        if (checked) selected.add(episode);
+        else selected.delete(episode);
+      }
+      return { ...previous, episodes: selected };
+    });
+  };
   const navRef = useRef<HTMLElement | null>(null);
 
   useEffect(() => {
@@ -316,14 +362,15 @@ const Sidebar: React.FC<SidebarProps> = ({
           result={scores}
           episodeId={episodeId}
           retry={retryScores}
+          fps={datasetInfo.fps}
         />
 
-        <a
+        <Link
           href={`/${datasetInfo.repoId}/batch`}
           className="pipeline-batch-link"
         >
           <span aria-hidden="true">▦</span> 批量视频预览
-        </a>
+        </Link>
         {storageError && (
           <p role="alert" className="pipeline-recycle-notice">
             {storageError}
@@ -342,7 +389,7 @@ const Sidebar: React.FC<SidebarProps> = ({
             {undo !== null && (
               <button
                 disabled={busy || cleaning}
-                onClick={() => changeEpisode(undo, "restore")}
+                onClick={() => changeEpisodes([undo], "restore")}
               >
                 撤销
               </button>
@@ -371,8 +418,8 @@ const Sidebar: React.FC<SidebarProps> = ({
                   className="pipeline-trash-button"
                   title={`将 Episode ${episode} 放入回收站`}
                   aria-label={`将 Episode ${episode} 放入回收站`}
-                  disabled={!recycle || busy || cleaning}
-                  onClick={() => changeEpisode(episode, "trash")}
+                  disabled={!canMutate}
+                  onClick={() => changeEpisodes([episode], "trash")}
                 >
                   <TrashIcon />
                 </button>
@@ -409,6 +456,48 @@ const Sidebar: React.FC<SidebarProps> = ({
               )}
             </div>
 
+            <div className="pipeline-batch-delete-controls">
+              {batch ? (
+                <>
+                  <label className="pipeline-batch-select-all">
+                    <input
+                      type="checkbox"
+                      checked={allVisibleSelected}
+                      disabled={!batchReady || !displayEpisodes.length}
+                      onChange={(event) =>
+                        selectEpisodes(displayEpisodes, event.target.checked)
+                      }
+                    />
+                    全选当前列表
+                  </label>
+                  <button
+                    type="button"
+                    disabled={busy}
+                    onClick={() => setBatch(null)}
+                  >
+                    取消
+                  </button>
+                </>
+              ) : (
+                <button
+                  type="button"
+                  disabled={
+                    !canMutate ||
+                    trashed.size >= datasetInfo.total_episodes
+                  }
+                  onClick={() =>
+                    recycle &&
+                    setBatch({
+                      revision: recycle.revision,
+                      episodes: new Set(),
+                    })
+                  }
+                >
+                  <TrashIcon /> 批量删除
+                </button>
+              )}
+            </div>
+
             <ul className="mt-2 space-y-px">
               {displayEpisodes.map((episode) => {
                 const active = episode === episodeId;
@@ -419,12 +508,24 @@ const Sidebar: React.FC<SidebarProps> = ({
                 }`;
                 return (
                   <li key={episode}>
-                    {onEpisodeSelect ? (
-                      <div className={itemClass}>
+                    <div className={itemClass}>
+                      {batch && (
+                        <input
+                          type="checkbox"
+                          className="pipeline-episode-select"
+                          aria-label={`选择 Episode ${episode}`}
+                          checked={batch.episodes.has(episode)}
+                          disabled={!batchReady}
+                          onChange={(event) =>
+                            selectEpisodes([episode], event.target.checked)
+                          }
+                        />
+                      )}
+                      {onEpisodeSelect ? (
                         <button
                           onClick={() => onEpisodeSelect(episode)}
                           aria-current={active ? "page" : undefined}
-                          className="flex-1 text-left"
+                          className="min-w-0 flex-1 text-left"
                         >
                           Episode {episode}
                           <EpisodeCode
@@ -432,37 +533,11 @@ const Sidebar: React.FC<SidebarProps> = ({
                             episode={episode}
                           />
                         </button>
-                        <EpisodeScoreBadge
-                          score={scoreByEpisode.get(episode)}
-                        />
-                        <button
-                          type="button"
-                          className="pipeline-trash-button"
-                          title={`将 Episode ${episode} 放入回收站`}
-                          aria-label={`将 Episode ${episode} 放入回收站`}
-                          disabled={!recycle || busy || cleaning}
-                          onClick={() => changeEpisode(episode, "trash")}
-                        >
-                          <TrashIcon />
-                        </button>
-                        <button
-                          onClick={() => toggle(episode)}
-                          className={`text-xs leading-none transition-colors ${
-                            flagged.has(episode)
-                              ? "text-orange-400 hover:text-orange-300"
-                              : "text-slate-600 hover:text-slate-400 opacity-0 group-hover:opacity-100"
-                          }`}
-                          title={flagged.has(episode) ? "取消标记" : "标记"}
-                        >
-                          ⚑
-                        </button>
-                      </div>
-                    ) : (
-                      <div className={itemClass}>
+                      ) : (
                         <Link
                           href={`./episode_${episode}`}
                           aria-current={active ? "page" : undefined}
-                          className="flex-1 text-left"
+                          className="min-w-0 flex-1 text-left"
                         >
                           Episode {episode}
                           <EpisodeCode
@@ -470,32 +545,41 @@ const Sidebar: React.FC<SidebarProps> = ({
                             episode={episode}
                           />
                         </Link>
-                        <EpisodeScoreBadge
-                          score={scoreByEpisode.get(episode)}
-                        />
-                        <button
-                          type="button"
-                          className="pipeline-trash-button"
-                          title={`将 Episode ${episode} 放入回收站`}
-                          aria-label={`将 Episode ${episode} 放入回收站`}
-                          disabled={!recycle || busy || cleaning}
-                          onClick={() => changeEpisode(episode, "trash")}
-                        >
-                          <TrashIcon />
-                        </button>
-                        <button
-                          onClick={() => toggle(episode)}
-                          className={`text-xs leading-none transition-colors ${
-                            flagged.has(episode)
-                              ? "text-orange-400 hover:text-orange-300"
-                              : "text-slate-600 hover:text-slate-400 opacity-0 group-hover:opacity-100"
-                          }`}
-                          title={flagged.has(episode) ? "取消标记" : "标记"}
-                        >
-                          ⚑
-                        </button>
+                      )}
+                      <div className="pipeline-episode-row-side">
+                        <EpisodeRatingBadge score={ratings.get(episode)} />
+                        <div className="pipeline-episode-row-actions">
+                          <EpisodeScoreBadge
+                            score={scoreByEpisode.get(episode)}
+                          />
+                          {!batch && (
+                            <button
+                              type="button"
+                              className="pipeline-trash-button"
+                              title={`将 Episode ${episode} 放入回收站`}
+                              aria-label={`将 Episode ${episode} 放入回收站`}
+                              disabled={!canMutate}
+                              onClick={() =>
+                                changeEpisodes([episode], "trash")
+                              }
+                            >
+                              <TrashIcon />
+                            </button>
+                          )}
+                          <button
+                            onClick={() => toggle(episode)}
+                            className={`text-xs leading-none transition-colors ${
+                              flagged.has(episode)
+                                ? "text-orange-400 hover:text-orange-300"
+                                : "text-slate-600 hover:text-slate-400 opacity-0 group-hover:opacity-100"
+                            }`}
+                            title={flagged.has(episode) ? "取消标记" : "标记"}
+                          >
+                            ⚑
+                          </button>
+                        </div>
                       </div>
-                    )}
+                    </div>
                   </li>
                 );
               })}
@@ -526,6 +610,26 @@ const Sidebar: React.FC<SidebarProps> = ({
                 >
                   下一页 ›
                 </button>
+              </div>
+            )}
+            {batch && (
+              <div className="pipeline-batch-delete-footer">
+                <p role="status">已选择 {batch.episodes.size} 个 Episode</p>
+                <button
+                  type="button"
+                  disabled={!batchReady || !batch.episodes.size}
+                  onClick={() =>
+                    changeEpisodes(
+                      [...batch.episodes].sort((a, b) => a - b),
+                      "trash",
+                      true,
+                    )
+                  }
+                >
+                  <TrashIcon />{" "}
+                  {busy ? "正在删除…" : `批量删除 (${batch.episodes.size})`}
+                </button>
+                <small>放入回收站，可恢复</small>
               </div>
             )}
           </>

@@ -264,7 +264,10 @@ class AnnotationWorkbench:
                 candidates = [
                     c
                     for c in (
-                        self.store.all("annotation_candidate")
+                        self.store.query_records(
+                            "annotation_candidate",
+                            equals={"dataset": dataset, "episode": ep},
+                        )
                         if initial_candidates is None
                         else initial_candidates
                     )
@@ -361,6 +364,7 @@ class AnnotationWorkbench:
     def save(self, dataset, episode, body: SaveAnnotation):
         key, path, _ = self.legacy.resolve(dataset)
         with annotation_lock(self.store, key, [episode]):
+            self.legacy.resolver.assert_episode_writable(key, episode)
             _, path, job, snapshot, data = self.context(dataset)
             row, item = self._head(
                 dataset, episode, path, job, snapshot, data, source_key=key
@@ -377,7 +381,10 @@ class AnnotationWorkbench:
             } and any(
                 h.get("episode_id") == row["id"]
                 and content_key(h["document"]) == content_key(doc)
-                for h in self.store.all("annotation_episode_history")
+                for h in self.store.query_records(
+                    "annotation_episode_history",
+                    equals={"episode_id": row["id"]},
+                )
             )
             if template_key(doc) != template_key(old) and not trusted_template_restore:
                 mapping = body.template_mapping
@@ -410,8 +417,10 @@ class AnnotationWorkbench:
             if body.operation in {"undo", "redo", "restore"}:
                 histories = [
                     r
-                    for r in self.store.all("annotation_episode_history")
-                    if r.get("episode_id") == row["id"]
+                    for r in self.store.query_records(
+                        "annotation_episode_history",
+                        equals={"episode_id": row["id"]},
+                    )
                 ]
                 # The current head also covers the first edit of an imported
                 # confirmed sidecar, before its base is archived on publish.
@@ -506,11 +515,12 @@ class AnnotationWorkbench:
             _, path, job, snapshot, data = self.context(dataset)
             rows = []
             candidate_index = {}
-            for candidate in self.store.all("annotation_candidate"):
-                if candidate["dataset"] == dataset:
-                    candidate_index.setdefault(candidate["episode"], []).append(
-                        candidate
-                    )
+            for candidate in self.store.query_records(
+                "annotation_candidate", equals={"dataset": dataset}
+            ):
+                candidate_index.setdefault(candidate["episode"], []).append(
+                    candidate
+                )
             for item in data["episodes"]:
                 ep = item["episode_index"]
                 row, _ = self._head(
@@ -573,6 +583,7 @@ class AnnotationWorkbench:
             raise DomainError("来源已变化，请重新核对导出清单", 409)
         episodes = []
         for ep in sorted(set(body.episodes)):
+            self.legacy.resolver.assert_episode_writable(key, ep)
             row, item = self._head(
                 dataset, ep, path, job, snapshot, data, source_key=key
             )
@@ -645,11 +656,10 @@ class AnnotationWorkbench:
 
     def candidates(self, dataset, episode):
         self.episode(dataset, episode)
-        return [
-            r
-            for r in self.store.all("annotation_candidate")
-            if r["dataset"] == dataset and r["episode"] == episode
-        ]
+        return self.store.query_records(
+            "annotation_candidate",
+            equals={"dataset": dataset, "episode": episode},
+        )
 
     def add_candidate(
         self,
@@ -714,6 +724,7 @@ class AnnotationWorkbench:
     def apply(self, dataset, episode, body: ApplyCandidate):
         key, _, _ = self.legacy.resolve(dataset)
         with annotation_lock(self.store, key, [episode]):
+            self.legacy.resolver.assert_episode_writable(key, episode)
             _, path, job, snapshot, data = self.context(dataset)
             row, item = self._head(
                 dataset, episode, path, job, snapshot, data, source_key=key
@@ -757,11 +768,10 @@ class AnnotationWorkbench:
 
     def history(self, dataset, episode):
         head = self.episode(dataset, episode)
-        return [
-            r
-            for r in self.store.all("annotation_episode_history")
-            if r["episode_id"] == head["id"]
-        ]
+        return self.store.query_records(
+            "annotation_episode_history",
+            equals={"episode_id": head["id"]},
+        )
 
     def export_plan(self, dataset, body: Selection):
         bundle = self.bundle(dataset, body)

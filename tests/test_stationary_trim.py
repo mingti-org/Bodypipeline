@@ -8,6 +8,7 @@ import sys
 from pathlib import Path
 from types import SimpleNamespace
 
+import numpy as np
 import pytest
 from fastapi.testclient import TestClient
 
@@ -803,6 +804,75 @@ def test_embedded_manual_trim_jobs_require_matching_preview(
         assert opened.json() == {"url": "/bp/manual-ok/episode_0"}
 
 
+def test_builtin_in_place_trim_preview_refreshes_open_generation(
+    settings_factory, tmp_path
+):
+    settings = settings_factory(
+        "server", viewer_mode="builtin", import_roots=[tmp_path]
+    )
+    app = create_app(settings, background=False)
+    _, source_path = seed(app)
+    app.state.viewer.registry.register("source", source_path)
+    store = app.state.ingest.store
+    store.put(
+        "job",
+        "manual-in-place",
+        {
+            "id": "manual-in-place",
+            "key": "manual-in-place",
+            "state": "COMPLETED",
+            "operation": "manual_trim",
+            "source_job_id": "source",
+            "in_place": True,
+            "created_at": 1,
+        },
+    )
+    info = json.loads((source_path / "meta/info.json").read_text())
+    info["bodypipeline_revision"] = "trimmed-2"
+    (source_path / "meta/info.json").write_text(json.dumps(info))
+    headers = {"Authorization": "Bearer " + settings.token}
+
+    with TestClient(app, headers=headers) as client:
+        opened = client.post(
+            "/api/manual-trims/source/jobs/manual-in-place/preview"
+        )
+        assert opened.status_code == 200, opened.text
+        assert opened.json() == {"url": "/bp/source/episode_0"}
+    assert (
+        app.state.viewer.registry.check("bp/source", verify_asset=True)[1]
+        == "ok"
+    )
+
+
+def test_in_place_trim_finalizer_refreshes_open_preview_generation(
+    settings_factory, tmp_path
+):
+    settings = settings_factory(
+        "server", viewer_mode="builtin", import_roots=[tmp_path]
+    )
+    app = create_app(settings, background=False)
+    _, source_path = seed(app)
+    app.state.viewer.registry.register("source", source_path)
+    info = json.loads((source_path / "meta/info.json").read_text())
+    info["bodypipeline_revision"] = "trimmed-3"
+    (source_path / "meta/info.json").write_text(json.dumps(info))
+    assert (
+        app.state.viewer.registry.check("bp/source", verify_asset=True)[1]
+        == "stale"
+    )
+
+    job = {
+        "id": "manual-in-place",
+        "source_job_id": "source",
+        "manual_episode": 0,
+    }
+    app.state.trims._refresh_source_job(job, source_path, info)
+    assert (
+        app.state.viewer.registry.check("bp/source", verify_asset=True)[1]
+        == "ok"
+    )
+
+
 def test_embedded_gateway_apis_stay_absent_when_disabled(settings_factory):
     settings = settings_factory("server", letools_bin=sys.executable)
     app = create_app(settings, background=False)
@@ -1515,4 +1585,367 @@ def test_real_conversion_removes_mid_recording_static_intervals(
     assert len(lineage["episodes"]) == 1
     # The raw capture is only read, never mutated by the in-conversion trim.
     assert all((raw / entry["path"]).is_file() for entry in manifest["files"])
+
+
+def test_video_trim_reports_link_remux_and_reencode_without_changing_outputs(
+    tmp_path, monkeypatch
+):
+    import sys
+    from fractions import Fraction
+    from types import SimpleNamespace
+
+    from pipeline.server.recycle_worker import _trim_video
+
+    class Packet:
+        def __init__(self, pts, keyframe):
+            self.pts = pts
+            self.dts = pts
+            self.time_base = Fraction(1, 10)
+            self.is_keyframe = keyframe
+            self.stream = None
+
+    class Container:
+        def __init__(self, path, *, mode, frames, keyframe_at=0):
+            self.path = path
+            self.mode = mode
+            self.frames = frames
+            self.keyframe_at = keyframe_at
+            stream = SimpleNamespace(
+                duration=frames,
+                time_base=Fraction(1, 10),
+                codec_context=SimpleNamespace(has_b_frames=mode == "reencode"),
+                width=32,
+                height=24,
+            )
+            self.streams = SimpleNamespace(video=[stream])
+            self.stream = stream
+            self.muxed = 0
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_args):
+            return False
+
+        def add_stream_from_template(self, stream):
+            return SimpleNamespace(time_base=stream.time_base)
+
+        def add_stream(self, codec, *, rate):
+            assert codec == "libx264"
+            target = SimpleNamespace(
+                width=0,
+                height=0,
+                pix_fmt="",
+                options={},
+                thread_count=0,
+                encoded_frames=0,
+            )
+
+            def encode(frame=None):
+                if frame is None:
+                    return []
+                target.encoded_frames += 1
+                return [Packet(frame.pts, False)]
+
+            target.encode = encode
+            return target
+
+        def demux(self, stream):
+            for index in range(self.frames):
+                yield Packet(index, index == self.keyframe_at)
+
+        def decode(self, stream_or_video=0, *, video=None):
+            if video is not None:
+                stream_or_video = video
+            if isinstance(stream_or_video, int):
+                count = FakeAV.output_frames.get(self.path, 0)
+            else:
+                count = self.frames
+            for index in range(count):
+                frame = SimpleNamespace(
+                    pts=index, time_base=Fraction(1, 10)
+                )
+
+                def reformat(_frame=frame, **_kwargs):
+                    return _frame
+
+                frame.reformat = reformat
+                yield frame
+
+        def mux(self, packet):
+            self.muxed += 1
+
+    class FakeAV:
+        output_frames = {}
+        source_mode = {}
+
+        @classmethod
+        def open(cls, path, mode="r"):
+            path = str(path)
+            if mode == "r" and path in cls.source_mode:
+                spec = cls.source_mode[path]
+                return Container(
+                    path,
+                    mode=spec["mode"],
+                    frames=spec["frames"],
+                    keyframe_at=spec.get("keyframe_at", 0),
+                )
+            if mode == "w":
+                return Container(path, mode="write", frames=0)
+            return Container(path, mode="check", frames=0)
+
+    monkeypatch.setitem(sys.modules, "av", FakeAV)
+    source = tmp_path / "source.mp4"
+    source.write_bytes(b"fake-video")
+    fps = Fraction(10, 1)
+
+    full = tmp_path / "full.mp4"
+    FakeAV.source_mode = {str(source): {"mode": "link", "frames": 10}}
+    assert _trim_video(source, full, [(0, 1)], fps) == {
+        "mode": "link",
+        "encoded_frames": 0,
+    }
+    assert full.stat().st_ino == source.stat().st_ino
+
+    remux = tmp_path / "remux.mp4"
+    FakeAV.source_mode = {
+        str(source): {"mode": "remux", "frames": 10, "keyframe_at": 2}
+    }
+    FakeAV.output_frames = {str(remux): 3}
+    assert _trim_video(source, remux, [(0.2, 0.5)], fps) == {
+        "mode": "remux",
+        "encoded_frames": 0,
+    }
+
+    encoded = tmp_path / "encoded.mp4"
+    FakeAV.source_mode = {
+        str(source): {"mode": "reencode", "frames": 10, "keyframe_at": 0}
+    }
+    FakeAV.output_frames = {str(encoded): 3}
+    assert _trim_video(source, encoded, [(0.2, 0.5)], fps) == {
+        "mode": "reencode",
+        "encoded_frames": 3,
+    }
+
+
+def _moving_sequence(count: int, start: float = 0.0):
+    return np.asarray(
+        [[start + index * 0.1, start + index * 0.1] for index in range(count)],
+        dtype=np.float64,
+    )
+
+
+def _static_sequence(count: int, value: float = 0.0):
+    return np.full((count, 2), value, dtype=np.float64)
+
+
+def _sequence_cases():
+    moving = _moving_sequence(30)
+    boundary = np.concatenate(
+        [
+            _static_sequence(8, 0.0),
+            _moving_sequence(12, 0.5),
+            _static_sequence(8, 1.6),
+        ]
+    )
+    interior = np.concatenate(
+        [
+            _static_sequence(6, 0.0),
+            _moving_sequence(10, 0.0),
+            _static_sequence(6, 0.9),
+            _moving_sequence(10, 0.9),
+            _static_sequence(6, 1.8),
+        ]
+    )
+    single_action = np.concatenate(
+        [
+            _static_sequence(5, 0.0),
+            np.asarray([[0.2, 0.2]]),
+            _static_sequence(5, 0.2),
+        ]
+    )
+    threshold = np.asarray(
+        [
+            [0.0, 0.0],
+            [0.0019, 0.0],
+            [0.0038, 0.0],
+            [0.0038, 0.0038],
+            [0.0059, 0.0038],
+            [0.0080, 0.0038],
+            [0.0101, 0.0038],
+        ],
+        dtype=np.float64,
+    )
+    repeated = np.repeat(
+        np.asarray(
+            [
+                [0.0, 0.0],
+                [0.5, 0.5],
+                [0.5, 0.5],
+                [1.0, 1.0],
+                [1.0, 1.0],
+                [1.5, 1.5],
+            ],
+            dtype=np.float64,
+        ),
+        [4, 1, 3, 1, 3, 4],
+        axis=0,
+    )
+    return {
+        "zero_delete": moving,
+        "boundary": boundary,
+        "interior_multi": interior,
+        "short_action": single_action,
+        "threshold_boundary": threshold,
+        "repeated_sampling": repeated,
+        "fully_static": _static_sequence(20),
+        "too_short": _static_sequence(1),
+        "single_frame_motion": _moving_sequence(1),
+    }
+
+
+@pytest.mark.parametrize("case", list(_sequence_cases()))
+def test_shared_conversion_plan_matches_both_legacy_detectors(case):
+    import json
+
+    from pipeline.server import conversion_trim, static_intervals
+    from pipeline.server.trim_worker import _plan_ranges
+
+    values = _sequence_cases()[case]
+    stationary_policy = policy()
+    old_stationary = detect_dataset({0: values}, stationary_policy)["episodes"][0]
+    planned = conversion_trim.plan_episode(
+        conversion_trim.MODE_STATIONARY,
+        values,
+        stationary_policy,
+        0,
+    )
+    assert planned["ranges"] == [
+        list(value)
+        for value in _plan_ranges(old_stationary, old_stationary["frames"])
+    ]
+    for key in (
+        "status",
+        "reason",
+        "frames",
+        "keep_start",
+        "keep_stop",
+        "head_removed",
+        "tail_removed",
+    ):
+        assert planned["row"][key] == old_stationary[key], key
+    assert planned["policy"]["thresholds"] == stationary_policy["thresholds"]
+    assert planned["detection_policy"] == detect_dataset(
+        {0: values}, stationary_policy
+    )["policy"]
+    assert planned["output_frames"] == sum(
+        stop - start for start, stop in planned["ranges"]
+    )
+    assert conversion_trim.conversion_error(
+        conversion_trim.MODE_STATIONARY, planned
+    ) is None
+    json.dumps(planned)
+
+    interval_policy = static_intervals.resolve_policy(
+        static_intervals.normalize_policy(
+            {
+                "feature": "observation.state",
+                "default_threshold": 0.02,
+                "candidate_features": ["observation.state"],
+            }
+        ),
+        FEATURES,
+        10,
+    )
+    old_static = static_intervals.detect_dataset({0: values}, interval_policy)[
+        "episodes"
+    ][0]
+    static_plan = conversion_trim.plan_episode(
+        conversion_trim.MODE_STATIC, values, interval_policy, 0
+    )
+    assert static_plan["ranges"] == [
+        list(value) for value in _plan_ranges(old_static, old_static["frames"])
+    ]
+    for key in (
+        "status",
+        "reason",
+        "frames",
+        "keep_frames",
+        "removed_frames",
+        "output_episodes",
+    ):
+        assert static_plan["row"][key] == old_static[key], key
+    assert static_plan["policy"]["thresholds"] == interval_policy["thresholds"]
+    assert static_plan["output_frames"] == sum(
+        stop - start for start, stop in static_plan["ranges"]
+    )
+    json.dumps(static_plan)
+
+
+def test_shared_conversion_plan_rejects_removed_episodes_and_bad_ranges():
+    from pipeline.server import conversion_trim
+
+    stationary_policy = policy(remove_fully_static=True)
+    values = _static_sequence(6)
+    removed = conversion_trim.plan_episode(
+        conversion_trim.MODE_STATIONARY,
+        values,
+        stationary_policy,
+        3,
+    )
+    assert removed["row"]["status"] == "removed"
+    assert removed["ranges"] == []
+    assert removed["output_frames"] == 0
+    assert "不允许删除整段" in conversion_trim.conversion_error(
+        conversion_trim.MODE_STATIONARY, removed
+    )
+    assert conversion_trim.PLAN_VERSION == 1
+    assert removed["source_episode_index"] == 3
+
+    assert conversion_trim.normalize_ranges(
+        {"keep_ranges": [[0, 2], [2, 4], [6, 7]]}, 8
+    ) == [(0, 4), (6, 7)]
+    assert conversion_trim.normalize_ranges(
+        {"keep_start": 1, "keep_stop": 4}, 5
+    ) == [(1, 4)]
+    for bad in (
+        {"keep_ranges": [[2, 2]]},
+        {"keep_ranges": [[0, 3], [2, 4]]},
+        {"keep_ranges": [[0, 6]]},
+        {"keep_ranges": [[-1, 2]]},
+        {"keep_ranges": [[0, 2, 3]]},
+    ):
+        with pytest.raises(ValueError):
+            conversion_trim.normalize_ranges(bad, 5)
+
+
+def test_conversion_policy_forces_keep_fully_static_episode():
+    from pipeline.server.trims import TrimRunner
+
+    runner = TrimRunner.__new__(TrimRunner)
+    runner.provider_policy = lambda job, hook="stationary_trim_policy": (
+        {
+            "remove_fully_static": True,
+            "min_idle_seconds": 0.2,
+            "min_active_seconds": 0.1,
+        }
+        if hook == "stationary_trim_policy"
+        else {}
+    )
+    info = {
+        "features": FEATURES,
+        "fps": 10,
+    }
+    mode, resolved = runner.conversion_policy(
+        {"trim_idle_frames": True, "trim_static_intervals": False}, info
+    )
+    assert mode == "trim_idle_frames"
+    assert resolved["remove_fully_static"] is False
+    # Static-interval conversion keeps the policy shape but never rewrites
+    # standalone threshold scaling.
+    mode, resolved = runner.conversion_policy(
+        {"trim_idle_frames": False, "trim_static_intervals": True}, info
+    )
+    assert mode == "trim_static_intervals"
+    assert resolved["thresholds"] == [0.02, 0.02]
 

@@ -1,12 +1,12 @@
 # BodyPipeline
 
-> **Server 分支部署快照（2026-11-11）**：主服务运行源码已同步，生产凭据、
+> **Server 分支部署快照（2026-12-24）** 已同步 8081 主服务的运行源码，生产凭据、
 > 内网入口及运行数据不包含在内。同步范围、配置示例及部署差异见
 > [Server 部署源码快照](docs/server-deployed-snapshot.md)。
 
 **面向机器人遥操作采集、传输与 LeRobot 数据处理的 Client / Server 数据管线。**
 
-BodyPipeline 在机器人端提供 Web 数采工作台，在服务器端统一完成原始数据接收、时间对齐、LeRobot v2.1 / v3.0 转换、质量检查和 Visualizer 预览。系统基于 [letools](https://github.com/XieWeikai/letools) 构建，采用 FastAPI + 原生 Web 页面、文件目录 + JSON 状态持久化，不需要数据库，也不要求前端构建。
+BodyPipeline 在机器人端提供 Web 数采工作台，在服务器端统一完成原始数据接收、时间对齐、LeRobot v2.1 / v3.0 转换、质量检查和 Visualizer 预览。系统基于 [letools](https://github.com/XieWeikai/letools) 和 FastAPI 构建。默认使用 JSON 保存状态，8081 部署使用 PostgreSQL 和内置 Viewer。采集文件与 LeRobot 数据集保存在文件系统中。
 
 [快速开始](#快速开始) · [系统架构](#系统架构) · [Server 工作台](#server-工作台) · [机器人适配](#机器人适配) · [文档](#文档)
 
@@ -380,10 +380,10 @@ patches/                    # AgileX ALOHA recorder 修复补丁与 Visualizer �
 - 运行时聚焦主从臂遥操作；运动控制、急停、模型训练和 DAgger 不在本项目范围内。
 - Server 支持多 Runtime/Provider 路由，但当前只正式适配 AgileX；新增机器人仍需实现并验证 Provider。页面按机器人类型筛选只是展示层，代码路由始终由认证设备绑定和 Server 配置决定。
 - 旧单 Profile 配置仍可用：未配置 `profiles` 时会自动生成 Runtime `default`；新部署建议显式配置 `profiles` 与 `default_profile`。
-- 单服务器、单管理角色；没有多租户 RBAC、OIDC、分布式任务调度或数据库。
+- 服务支持 JSON 和 PostgreSQL 两种状态后端。已有 JSON 状态的环境切换前需要迁移并校验数据。
 - 相机预览使用低帧率 JPEG 轮询，不是 WebRTC；预览与原始录制相互独立。
 - 丢弃数据会被隔离到 `discarded/`，不会立即物理删除。上传成功后只清理已封存到 HDF5 的 `raw/episode0/` recorder 临时目录；`episode.hdf5` 与 Manifest 保留，失败上传不会触发清理。
-- Visualizer 常驻且只读，预览链接默认 30 分钟过期，入口与 Server 共用 `PIPELINE_TOKEN`；仍不应暴露到公网。
+- `viewer_mode=builtin` 由 Server 直接提供预览页面和数据接口。预览入口应保留访问控制。
 - Doctor 输出质量报告，不自动修复、裁剪或删除数据。
 - AgileX ALOHA 静态采集已通过 recorder 启停和流间隔回归，但真实遥操作动作有效性仍需按机器人任务验收。
 

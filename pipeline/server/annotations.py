@@ -82,8 +82,12 @@ class AnnotationRunner:
     def recover(self):
         """A restart cannot adopt a running subprocess; keep finished work."""
 
-        for row in self.store.all("annotation"):
+        for row in self.store.query_records(
+            "annotation", states={"RUNNING", "QUEUED"}
+        ):
             if row["state"] == RUNNING:
+                if hasattr(self.store, "claim_work"):
+                    continue
                 self.save(
                     row,
                     state=INTERRUPTED,
@@ -92,7 +96,7 @@ class AnnotationRunner:
                     cancel_requested=False,
                     finished_at=now(),
                 )
-            elif row["state"] == QUEUED:
+            else:
                 # Model keys only exist in memory, so a queued task cannot run
                 # after a restart. Flora has no task key and can also resume,
                 # but it remains explicit for the same queue-state reason.
@@ -213,9 +217,8 @@ class AnnotationRunner:
 
     def _task_spend(self, jid: str) -> float:
         total = 0.0
-        for row in self.store.all("annotation"):
-            if row.get("job_id") == jid:
-                total += self._charged(row)
+        for row in self.store.query_records("annotation", equals={"job_id": jid}):
+            total += self._charged(row)
         return total
 
     def _daily_spend(self) -> float:
@@ -224,13 +227,11 @@ class AnnotationRunner:
         midnight = time.time() - (time.time() % 86400)
         total = 0.0
         for kind in ("analysis", "annotation"):
-            for row in self.store.all(kind):
+            for row in self.store.query_records(kind, since=midnight):
                 cost = self._charged(row)
                 if cost <= 0:
                     continue
-                stamp = float(row.get("finished_at") or row.get("created_at") or 0)
-                if stamp >= midnight:
-                    total += cost
+                total += cost
         return total
 
     def budget(self, jid: str, episodes: int) -> dict:
@@ -525,62 +526,65 @@ class AnnotationRunner:
                 ):
                     raise DomainError("输出 token 上限应在 256 到 200000 之间", 400)
 
-            for row in self.store.all("annotation"):
-                if row["job_id"] == job_id and row["state"] in ACTIVE:
-                    active_engine = str(
-                        row.get("engine") or row.get("backend") or DEFAULT_ENGINE
+            for row in self.store.query_records(
+                "annotation",
+                equals={"job_id": job_id},
+                states=ACTIVE,
+            ):
+                active_engine = str(
+                    row.get("engine") or row.get("backend") or DEFAULT_ENGINE
+                )
+                if active_engine != engine:
+                    other_label = (
+                        BACKENDS[active_engine].label
+                        if active_engine in BACKENDS
+                        else active_engine
                     )
-                    if active_engine != engine:
-                        other_label = (
-                            BACKENDS[active_engine].label
-                            if active_engine in BACKENDS
-                            else active_engine
-                        )
-                        raise DomainError(
-                            f"该数据集已有使用另一标注后端（{other_label}）的活动任务，"
-                            "请等待完成或取消后再切换标注引擎",
-                            409,
-                        )
-                    if (row.get("task_template") or {}).get("id") != template_id or (
-                        template and row.get("template_signature") != digest(template)
-                    ):
-                        raise DomainError(
-                            "该数据集已有使用其他模板的 AI 任务，请等待完成或取消后再提交",
-                            409,
-                        )
-                    requested = {
-                        "model": model,
-                        "note": note,
-                        "concurrency": concurrency,
-                        "reasoning": reasoning,
-                        "sample_fps": float(sample_fps),
-                        "inspection": inspection,
-                        "field_dictionary": field_dictionary,
-                        "max_tokens": max_tokens,
-                        "run_scope": run_scope,
-                        "selected_episodes": sorted(set(episodes))
-                        if episodes
-                        else None,
-                        "boundary_target_s": boundary_target_s,
-                        "boundary_window_s": boundary_window_s,
-                    }
-                    if any(
-                        row.get(
-                            k,
-                            {
-                                "run_scope": "full",
-                                "boundary_target_s": 0.2,
-                                "boundary_window_s": 1.0,
-                            }.get(k),
-                        )
-                        != v
-                        for k, v in requested.items()
-                    ):
-                        raise DomainError(
-                            "已有不同参数或运行范围的任务，请先等待或取消；不会静默复用",
-                            409,
-                        )
-                    return row
+                    raise DomainError(
+                        f"该数据集已有使用另一标注后端（{other_label}）的活动任务，"
+                        "请等待完成或取消后再切换标注引擎",
+                        409,
+                    )
+                if (row.get("task_template") or {}).get("id") != template_id or (
+                    template and row.get("template_signature") != digest(template)
+                ):
+                    raise DomainError(
+                        "该数据集已有使用其他模板的 AI 任务，请等待完成或取消后再提交",
+                        409,
+                    )
+                requested = {
+                    "model": model,
+                    "note": note,
+                    "concurrency": concurrency,
+                    "reasoning": reasoning,
+                    "sample_fps": float(sample_fps),
+                    "inspection": inspection,
+                    "field_dictionary": field_dictionary,
+                    "max_tokens": max_tokens,
+                    "run_scope": run_scope,
+                    "selected_episodes": sorted(set(episodes))
+                    if episodes
+                    else None,
+                    "boundary_target_s": boundary_target_s,
+                    "boundary_window_s": boundary_window_s,
+                }
+                if any(
+                    row.get(
+                        k,
+                        {
+                            "run_scope": "full",
+                            "boundary_target_s": 0.2,
+                            "boundary_window_s": 1.0,
+                        }.get(k),
+                    )
+                    != v
+                    for k, v in requested.items()
+                ):
+                    raise DomainError(
+                        "已有不同参数或运行范围的任务，请先等待或取消；不会静默复用",
+                        409,
+                    )
+                return row
 
             credentials = (
                 {}
@@ -668,8 +672,9 @@ class AnnotationRunner:
                 "boundary_window_s": boundary_window_s,
                 "base_revisions": {
                     str(r["episode"]): r["revision"]
-                    for r in self.store.all("annotation_episode")
-                    if r["dataset"] == job_id
+                    for r in self.store.query_records(
+                        "annotation_episode", equals={"dataset": job_id}
+                    )
                 },
                 "episode_count": 0,
                 "episodes_done": 0,
@@ -1059,7 +1064,20 @@ class AnnotationRunner:
     def tick(self):
         if self.shutdown_requested.is_set() or self._running:
             return False
-        queued = [r for r in self.store.all("annotation") if r["state"] == QUEUED]
+        if hasattr(self.store, "claim_work"):
+            claimed = self.store.claim_work(
+                "annotation", running_updates={"started_at": now()}
+            )
+            if claimed is None:
+                return False
+            row, attempt_id = claimed
+            with self.store.bind_attempt(attempt_id):
+                try:
+                    self.run(row)
+                finally:
+                    self.store.finish_attempt(attempt_id)
+            return True
+        queued = self.store.query_records("annotation", states={QUEUED})
         if not queued:
             return False
         self.run(queued[-1])
@@ -1314,8 +1332,11 @@ class AnnotationRunner:
                         progress = argus_annotation.progress(work)
                         # Re-read first: a concurrent cancel must not be undone by
                         # writing back a stale copy of the record.
+                        current = self.store.get("annotation", row["id"])
+                        if current.get("cancel_requested"):
+                            event.set()
                         row = self.save(
-                            self.store.get("annotation", row["id"]),
+                            current,
                             stage=stage,
                             episode_count=progress["episodes"],
                             episodes_done=progress["labelled"],
@@ -1547,7 +1568,18 @@ class AnnotationRunner:
                             **({"remote_env": env} if self.runner is not None else {}),
                         )
                         deadline = time.monotonic() + timeout
+                        next_cancel_check = 0.0
                         while process.poll() is None:
+                            if time.monotonic() >= next_cancel_check:
+                                next_cancel_check = time.monotonic() + 2.0
+                                try:
+                                    current = self.store.get(
+                                        "annotation", row["id"]
+                                    )
+                                except DomainError:
+                                    current = {}
+                                if current.get("cancel_requested"):
+                                    event.set()
                             if event.is_set():
                                 state, stage = CANCELLED, "已取消"
                                 _terminate(process)
@@ -1717,9 +1749,12 @@ class AnnotationRunner:
         with self._workbench_lock:
             stamps = self._workbench_stamps
             for row in sorted(
-                self.store.all("annotation"), key=lambda row: row.get("created_at", 0)
+                self.store.query_records(
+                    "annotation", equals={"job_id": dataset}
+                ),
+                key=lambda row: row.get("created_at", 0),
             ):
-                if row.get("job_id") != dataset or not row.get("task_template"):
+                if not row.get("task_template"):
                     continue
                 work = self.work(row)
                 files = [

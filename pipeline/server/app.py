@@ -3,7 +3,10 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import re
+import time
 from contextlib import asynccontextmanager
+from datetime import datetime, timezone
 from typing import Literal
 from urllib.parse import quote
 
@@ -36,7 +39,7 @@ from .deliveries import DeliveryScanner
 from .episode_validation import InvalidEpisodePolicy, RolloutResult, rollout_result
 from .execution_identity import execution_principal
 from .imports import ImportService
-from .ingest import IngestService
+from .ingest import IngestService, public_upload
 from .instruction_review import (
     ApplyInstructionsRequest,
     EpisodeSaveRequest,
@@ -45,7 +48,7 @@ from .instruction_review import (
 )
 from .instruction_worker import InstructionApplyRunner
 from .jobs import JobRunner
-from .listings import WorkbenchLists
+from .listings import COLLECTION_UPLOAD_FIELDS, WorkbenchLists
 from .providers import RuntimeCatalog
 from .quality import robot_profile_blockers
 from .storage import storage_path
@@ -57,9 +60,14 @@ from .viewer_gateway import (
     ManualTrimRequest,
     RecycleSelection,
     ViewerTransport,
+    builtin_enabled,
     embedded_enabled,
     public_viewer_origin,
+    viewer_mode,
+    viewer_routes_enabled,
 )
+
+UTC = timezone.utc
 
 # Fields only the per-job detail view needs. They are the bulk of the listing
 # response and are re-fetched from /api/jobs/{id} when a job is opened.
@@ -80,27 +88,6 @@ JOB_SUMMARY_OMIT = (
     "source_snapshot",
     "revision_plan",
 )
-
-# Keep the episode picker and Runtime checks intact; full manifests and paths
-# belong to the existing upload/detail APIs, not every workbench poll.
-COLLECTION_UPLOAD_FIELDS = frozenset(
-    {
-        "id",
-        "state",
-        "runtime_id",
-        "robot_type",
-        "robot_id",
-        "capture_mode",
-        "created_at",
-        "total_bytes",
-        "file_count",
-        "import_path",
-        "source_kind",
-        "rollout_result",
-        "conversion_blockers",
-    }
-)
-
 
 class ConversionRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
@@ -130,6 +117,14 @@ class AnalysisRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
     mode: Literal["local", "full"] = "local"
     episodes: list[int] | None = Field(default=None, max_length=1000)
+
+
+class ReconcileExecutionRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    outcome: Literal["KEEP", "RELEASE", "COMPLETED", "FAILED"]
+    reason: str = Field(min_length=1, max_length=2000)
+    external_job_id: str | None = Field(default=None, min_length=1, max_length=128)
+    evidence: dict | None = None
 
 
 class AnnotationRequest(BaseModel):
@@ -236,7 +231,25 @@ def registered_preview(transport: ViewerTransport, dataset_id: str) -> dict:
 
 
 def create_app(settings, background=True):
-    ingest = IngestService(settings)
+    read_only = bool(settings.read_only)
+    runtime_role = settings.runtime_role
+    if read_only:
+        background = False
+    database_engine = None
+    database_sessions = None
+    authoritative_store = None
+    if settings.state_backend == "postgres":
+        from .postgres.database import make_engine, make_session_factory
+        from .postgres.store import PostgresStore
+
+        database_engine = make_engine(settings)
+        database_sessions = make_session_factory(database_engine)
+        authoritative_store = PostgresStore(
+            settings, database_sessions, read_only=read_only
+        )
+        if settings.verify_browser:
+            authoritative_store.temporary_previews = {}
+    ingest = IngestService(settings, store=authoritative_store)
     runtimes = RuntimeCatalog(settings)
     imports = ImportService(settings, ingest, runtimes)
     user_sessions = SlurmIdentityBroker(settings)
@@ -252,10 +265,12 @@ def create_app(settings, background=True):
         runner.command,
         open_allocation=runner._open_allocation,
         close_allocation=runner._close_allocation,
+        catalog=runtimes,
     )
     analyses = AnalysisRunner(settings, ingest.store, runner.command)
     annotations = AnnotationRunner(settings, ingest.store, runtimes, runner=runner)
     viewer = ViewerManager(settings, ingest.store)
+    runner.preview_registry = viewer.registry
     datasets = DatasetManager(settings, runner, viewer)
     descriptions = DatasetDescriptions(settings, runner)
     deliveries = DeliveryScanner(
@@ -264,13 +279,25 @@ def create_app(settings, background=True):
     trims = runner.trims
     # Enqueueing consumers and marking deletions share one admission lock.
     checks.lock = analyses.lock = annotations.lock = runner.lock
-    lock = ProcessLock(settings.root / "server.lock")
+    lock_name = (
+        "server.lock" if runtime_role == "all" else f"server-{runtime_role}.lock"
+    )
+    lock = ProcessLock(settings.root / lock_name)
     stopping = asyncio.Event()
+    projector = None
+    projector_loop = None
+    query_gate = None
 
     def principal(request: Request) -> Principal:
         value = getattr(request.state, "principal", None)
         if value is None:
             raise DomainError("请先登录或提供有效凭据", 401)
+        return value
+
+    def admin_principal(request: Request) -> Principal:
+        value = principal(request)
+        if not value.is_admin:
+            raise DomainError("仅管理员可查看或对账外部执行", 403)
         return value
 
     def accessible_job(
@@ -310,6 +337,11 @@ def create_app(settings, background=True):
                     log.exception(
                         "worker tick failed: %s", getattr(worker, "__self__", worker)
                     )
+            if getattr(ingest.store, "backend", "json") == "postgres":
+                try:
+                    await asyncio.to_thread(viewer_transport.recycle.poll_receipts)
+                except Exception:
+                    log.exception("recycle receipt poll failed")
             try:
                 await asyncio.wait_for(stopping.wait(), settings.poll_seconds)
             except asyncio.TimeoutError:
@@ -327,6 +359,14 @@ def create_app(settings, background=True):
                 pass
 
     async def viewer_loop():
+        if viewer_mode(settings) != "legacy":
+            while not stopping.is_set():
+                await asyncio.to_thread(viewer.registry.prune)
+                try:
+                    await asyncio.wait_for(stopping.wait(), 2)
+                except asyncio.TimeoutError:
+                    pass
+            return
         # The Visualizer is a long-lived service: start it with the Server so a
         # preview click only has to register a dataset.
         await asyncio.to_thread(viewer.autostart)
@@ -363,33 +403,159 @@ def create_app(settings, background=True):
 
     @asynccontextmanager
     async def lifespan(app):
-        lock.acquire()
-        ingest.reconcile()
-        runner.recover()
-        checks.recover()
-        analyses.recover()
-        annotations.recover()
-        viewer.recover()
-        datasets.recover()
-        trims.recover()
-        instruction_apply.recover()
-        if background:
-            await asyncio.to_thread(lists.index.warm)
+        lock_acquired = False
+        authority_acquired = False
+        runs_recovery = not read_only and runtime_role in {
+            "all",
+            "scheduler",
+            "worker",
+        }
+        if not read_only:
+            lock.acquire()
+            lock_acquired = True
+        if (
+            runs_recovery
+            and settings.state_backend == "postgres"
+            and hasattr(ingest.store, "acquire_authority")
+        ):
+            try:
+                await asyncio.to_thread(
+                    ingest.store.acquire_authority, runtime_role
+                )
+                authority_acquired = True
+            except Exception:
+                if lock_acquired:
+                    lock.release()
+                raise
+        runs_background = (
+            background
+            and not read_only
+            and settings.runs_background_workers
+        )
+        if runs_recovery:
+            if hasattr(ingest.store, "recover_abandoned_attempts"):
+                await asyncio.to_thread(ingest.store.recover_abandoned_attempts)
+            await asyncio.to_thread(ingest.reconcile)
+            runner.recover()
+            checks.recover()
+            analyses.recover()
+            annotations.recover()
+            viewer.recover()
+            datasets.recover()
+            trims.recover()
+            instruction_apply.recover()
+            if runs_background and settings.state_backend != "postgres":
+                await asyncio.to_thread(lists.index.warm)
+        if (
+            read_only
+            and settings.database_mode != "off"
+            and query_gate is not None
+            and query_gate.database is not None
+        ):
+            from .postgres.database import database_health
+
+            health = await asyncio.to_thread(database_health, database_engine)
+            if not health["reachable"] or not health["up_to_date"]:
+                raise RuntimeError(
+                    "只读验证启动失败：数据库不可用或迁移版本不一致 "
+                    f"(current={health.get('migration')!r}, "
+                    f"expected={health.get('expected_migration')!r})"
+                )
+            query_gate.ready = True
+        elif (
+            runtime_role == "api"
+            and settings.state_backend == "postgres"
+            and query_gate is not None
+            and query_gate.database is not None
+        ):
+            query_gate.ready = True
+        elif (
+            runs_background
+            and runtime_role in {"all", "scheduler"}
+            and projector is not None
+            and query_gate is not None
+            and not query_gate.ready
+        ):
+            try:
+                await asyncio.to_thread(
+                    projector.sync_startup, trigger="startup"
+                )
+                query_gate.ready = True
+            except Exception:
+                log.exception(
+                    "initial PostgreSQL read model sync failed; "
+                    "projector loop will retry"
+                )
         tasks = (
             [
-                asyncio.create_task(loop()),
-                asyncio.create_task(conversion_loop()),
-                asyncio.create_task(annotation_loop()),
-                asyncio.create_task(viewer_loop()),
-                asyncio.create_task(delivery_loop()),
+                *(
+                    [
+                        asyncio.create_task(loop()),
+                        asyncio.create_task(annotation_loop()),
+                    ]
+                    if runtime_role in {"all", "worker"}
+                    else []
+                ),
+                *(
+                    [
+                        asyncio.create_task(conversion_loop()),
+                        asyncio.create_task(viewer_loop()),
+                        asyncio.create_task(delivery_loop()),
+                    ]
+                    if runtime_role in {"all", "scheduler"}
+                    else []
+                ),
             ]
-            if background
+            if runs_background
             else []
         )
+        if (
+            runs_background
+            and runtime_role in {"all", "scheduler"}
+            and projector_loop is not None
+        ):
+            tasks.append(asyncio.create_task(projector_loop()))
+        if (
+            runs_background
+            and hasattr(ingest.store, "heartbeat_worker")
+        ):
+            async def database_heartbeat_loop():
+                while not stopping.is_set():
+                    try:
+                        await asyncio.to_thread(ingest.store.heartbeat_worker)
+                    except Exception:
+                        log.exception("PostgreSQL worker heartbeat failed")
+                    try:
+                        await asyncio.wait_for(stopping.wait(), 10)
+                    except asyncio.TimeoutError:
+                        pass
+
+            tasks.append(asyncio.create_task(database_heartbeat_loop()))
+        if (
+            runs_background
+            and runs_recovery
+            and hasattr(ingest.store, "recover_abandoned_attempts")
+        ):
+            async def execution_recovery_loop():
+                while not stopping.is_set():
+                    try:
+                        await asyncio.to_thread(
+                            ingest.store.recover_abandoned_attempts
+                        )
+                    except Exception:
+                        log.exception("Execution lease recovery failed")
+                    try:
+                        await asyncio.wait_for(stopping.wait(), 30)
+                    except asyncio.TimeoutError:
+                        pass
+
+            tasks.append(asyncio.create_task(execution_recovery_loop()))
         try:
             yield
         finally:
             stopping.set()
+            if projector is not None:
+                projector.close()
             deliveries.stopping.set()
             runner.shutdown_requested.set()
             analyses.shutdown_requested.set()
@@ -399,21 +565,38 @@ def create_app(settings, background=True):
                     await asyncio.gather(*tasks)
             finally:
                 try:
-                    await asyncio.to_thread(runner.shutdown)
+                    if runs_background:
+                        await asyncio.to_thread(runner.shutdown)
                 finally:
                     try:
-                        viewer.stop()
+                        if authority_acquired and hasattr(
+                            ingest.store, "release_authority"
+                        ):
+                            ingest.store.release_authority()
                     finally:
                         try:
-                            viewer_transport.close()
+                            if query_gate is not None:
+                                query_gate.close()
                         finally:
                             try:
-                                user_sessions.close_all()
+                                if database_engine is not None:
+                                    database_engine.dispose()
                             finally:
                                 try:
-                                    app.state.annotation_media.close()
+                                    if runs_background:
+                                        viewer.stop()
                                 finally:
-                                    lock.release()
+                                    try:
+                                        viewer_transport.close()
+                                    finally:
+                                        try:
+                                            user_sessions.close_all()
+                                        finally:
+                                            try:
+                                                app.state.annotation_media.close()
+                                            finally:
+                                                if lock_acquired:
+                                                    lock.release()
 
     app = FastAPI(title="Embodied Pipeline Server", lifespan=lifespan)
     viewer_transport = ViewerTransport(
@@ -438,13 +621,32 @@ def create_app(settings, background=True):
     app.state.runtimes = runtimes
     app.state.datasets = datasets
     app.state.trims = trims
+    if read_only:
+        @app.middleware("http")
+        async def reject_read_only_writes(request: Request, call_next):
+            if settings.verify_browser and request.method == "POST" and (
+                request.url.path in {"/api/login", "/api/logout"}
+                or re.fullmatch(r"/api/jobs/[A-Za-z0-9_-]{1,128}/viewer", request.url.path)
+            ):
+                return await call_next(request)
+            if request.method not in {"GET", "HEAD", "OPTIONS"}:
+                return JSONResponse(
+                    {"detail": "只读验证角色禁止写操作"},
+                    status_code=403,
+                    headers={"Cache-Control": "no-store"},
+                )
+            return await call_next(request)
     install_security(
         app,
         settings,
         device_prefix="/device/",
         user_sessions=user_sessions,
     )
-    if embedded_enabled(settings):
+    if builtin_enabled(settings):
+        from .viewer_builtin import register_builtin_routes
+
+        register_builtin_routes(app, viewer_transport)
+    elif embedded_enabled(settings):
         viewer_transport.register(app, embedded=True)
     app.add_middleware(
         ListCompressionMiddleware,
@@ -483,11 +685,135 @@ def create_app(settings, background=True):
     def live():
         return {"service": "server", "alive": True}
 
+    @app.get("/readyz")
+    def ready():
+        checks = {"role": runtime_role, "database_mode": settings.database_mode}
+        ready_ok = True
+        engine = app.state.database_engine
+        if settings.database_mode != "off" and engine is not None:
+            from .postgres.database import database_health
+
+            try:
+                health = database_health(engine)
+            except Exception as exc:
+                health = {
+                    "reachable": False,
+                    "error": f"{type(exc).__name__}: {exc}"[:300],
+                }
+            checks["database"] = health
+            if not health.get("reachable") or not health.get("up_to_date"):
+                ready_ok = False
+            if (
+                projector is not None
+                and not read_only
+                and runtime_role in {"all", "scheduler", "worker"}
+            ):
+                status = projector.status()
+                last = (
+                    datetime.fromisoformat(status["last_success_at"])
+                    if status["last_success_at"]
+                    else None
+                )
+                age = (
+                    (datetime.now(UTC) - last).total_seconds()
+                    if last is not None
+                    else None
+                )
+                budget = max(30.0, float(settings.database_sync_seconds) * 3)
+                fresh = age is not None and age <= budget
+                checks["projector"] = {
+                    **status,
+                    "age_seconds": age,
+                    "freshness_budget_seconds": budget,
+                }
+                if not fresh or status.get("last_error"):
+                    ready_ok = False
+            elif projector is not None:
+                checks["projector"] = {
+                    "managed_by": "scheduler/worker",
+                    "pending": projector.pending_count(),
+                }
+            if (
+                settings.state_backend == "postgres"
+                and query_gate is not None
+                and not query_gate.ready
+            ):
+                ready_ok = False
+        else:
+            checks["database"] = {"enabled": False}
+        if (
+            not read_only
+            and settings.state_backend == "postgres"
+            and runtime_role in {"all", "scheduler", "worker"}
+            and hasattr(ingest.store, "authority_status")
+        ):
+            authority = ingest.store.authority_status()
+            checks["authority"] = authority
+            if not authority.get("acquired") or authority.get("lost"):
+                ready_ok = False
+        if query_gate is not None:
+            checks["query_gate"] = {
+                "ready": query_gate.ready,
+                "fallbacks": query_gate.fallbacks,
+                "mismatches": query_gate.mismatches,
+            }
+        payload = {
+            "service": "server",
+            "ready": ready_ok,
+            "checks": checks,
+        }
+        return JSONResponse(payload, status_code=200 if ready_ok else 503)
+
+    @app.get("/metrics")
+    def metrics():
+        payload = {
+            "service": "server",
+            "role": runtime_role,
+            "database_mode": settings.database_mode,
+            "state_backend": settings.state_backend,
+        }
+        engine = app.state.database_engine
+        if engine is not None:
+            payload["connection_pool"] = engine.pool.status()
+            try:
+                from .postgres.database import database_health
+
+                payload["database"] = database_health(engine)
+            except Exception as exc:
+                payload["database"] = {
+                    "reachable": False,
+                    "error": f"{type(exc).__name__}: {exc}"[:300],
+                }
+        if projector is not None:
+            payload["projector"] = projector.status()
+        if hasattr(ingest.store, "authority_status"):
+            payload["authority"] = ingest.store.authority_status()
+        if (
+            viewer_transport is not None
+            and hasattr(viewer_transport.registry.streams, "stats")
+        ):
+            payload["viewer_media"] = viewer_transport.registry.streams.stats()
+        if query_gate is not None:
+            payload["query_gate"] = {
+                "ready": query_gate.ready,
+                "fallbacks": query_gate.fallbacks,
+                "mismatches": query_gate.mismatches,
+            }
+        if hasattr(ingest.store, "monitoring_snapshot"):
+            try:
+                payload["queue"] = ingest.store.monitoring_snapshot()
+            except Exception as exc:
+                payload["queue"] = {
+                    "error": f"{type(exc).__name__}: {exc}"[:300]
+                }
+        return payload
+
     @app.get("/api/config")
     def config(request: Request):
         principal = getattr(request.state, "principal", None)
         return {
             "role": "server",
+            "read_only": read_only,
             "processing_mode": settings.processing_mode,
             "auto_process": settings.auto_process,
             "max_concurrent_jobs": settings.max_concurrent_jobs,
@@ -505,6 +831,129 @@ def create_app(settings, background=True):
             "current_user": principal.public() if principal else None,
             "user_login": user_sessions.enabled,
         }
+
+    @app.get("/api/admin/executions/{attempt_id}")
+    def admin_get_execution(attempt_id: str, request: Request):
+        admin_principal(request)
+        store = ingest.store
+        if not hasattr(store, "get_execution"):
+            raise DomainError("当前后端不支持外部执行对账", 409)
+        execution = store.get_execution(attempt_id)
+        if execution is None:
+            raise DomainError("执行尝试不存在", 404)
+        attempt = dict(execution["attempt"])
+        attempt.pop("execution_identity", None)
+        return {**execution, "attempt": attempt}
+
+    @app.post("/api/admin/executions/{attempt_id}/reconcile")
+    def admin_reconcile_execution(
+        attempt_id: str,
+        body: ReconcileExecutionRequest,
+        request: Request,
+    ):
+        actor = admin_principal(request)
+        store = ingest.store
+        if not hasattr(store, "reconcile_attempt"):
+            raise DomainError("当前后端不支持外部执行对账", 409)
+        execution = store.get_execution(attempt_id)
+        if execution is None:
+            raise DomainError("执行尝试不存在", 404)
+        attempt = execution["attempt"]
+        known_job_ids = {
+            str(value)
+            for value in [
+                attempt.get("slurm_job_id"),
+                *[
+                    submission.get("slurm_job_id")
+                    for submission in execution.get("submissions", [])
+                ],
+            ]
+            if value
+        }
+        external_job_id = (
+            str(body.external_job_id) if body.external_job_id else None
+        )
+        if (
+            external_job_id
+            and known_job_ids
+            and external_job_id not in known_job_ids
+        ):
+            raise DomainError("外部作业号与执行尝试不一致", 409)
+        evidence = dict(body.evidence or {})
+        if body.outcome in {"RELEASE", "COMPLETED", "FAILED"}:
+            source = str(evidence.get("source") or "").strip()
+            state = str(evidence.get("state") or "").strip().upper()
+            if not source or not state:
+                raise DomainError(
+                    "对账必须提供外部终态证据（source 与 state）", 400
+                )
+            allowed_states = {
+                "COMPLETED": {"COMPLETED"},
+                "FAILED": {
+                    "FAILED",
+                    "CANCELLED",
+                    "TIMEOUT",
+                    "OUT_OF_MEMORY",
+                    "NODE_FAIL",
+                    "BOOT_FAIL",
+                    "PREEMPTED",
+                    "DEADLINE",
+                    "REVOKED",
+                },
+                "RELEASE": {
+                    "CANCELLED",
+                    "FAILED",
+                    "COMPLETED",
+                    "TIMEOUT",
+                    "OUT_OF_MEMORY",
+                    "NODE_FAIL",
+                    "BOOT_FAIL",
+                    "PREEMPTED",
+                    "DEADLINE",
+                    "REVOKED",
+                    "NOT_FOUND",
+                    "GONE",
+                    "ABSENT",
+                },
+            }[body.outcome]
+            if state not in allowed_states:
+                raise DomainError(
+                    f"证据 state={state!r} 与 outcome={body.outcome} 不匹配",
+                    409,
+                )
+            evidence_job_id = (
+                str(
+                    evidence.get("job_id")
+                    or external_job_id
+                    or attempt.get("slurm_job_id")
+                    or ""
+                ).strip()
+                or None
+            )
+            if known_job_ids:
+                if not evidence_job_id:
+                    raise DomainError(
+                        "必须提供与执行尝试一致的外部作业号", 400
+                    )
+                if evidence_job_id not in known_job_ids:
+                    raise DomainError(
+                        "外部作业号与执行尝试不一致", 409
+                    )
+            external_job_id = evidence_job_id
+        changed = store.reconcile_attempt(
+            attempt_id,
+            outcome=body.outcome,
+            error=body.reason,
+            slurm_job_id=external_job_id,
+            actor=actor.username,
+            evidence=evidence,
+        )
+        updated = store.get_execution(attempt_id)
+        if updated is not None:
+            attempt_row = dict(updated["attempt"])
+            attempt_row.pop("execution_identity", None)
+            updated = {**updated, "attempt": attempt_row}
+        return {"changed": bool(changed), "execution": updated}
 
     @app.post("/api/imports", status_code=201)
     def import_dataset(body: ImportRequest):
@@ -576,7 +1025,7 @@ def create_app(settings, background=True):
             runtime = runtimes.for_device(
                 request.state.device, raw_format=manifest.get("raw_format")
             )
-            return await asyncio.to_thread(
+            row = await asyncio.to_thread(
                 ingest.create,
                 manifest,
                 data["target"],
@@ -584,6 +1033,7 @@ def create_app(settings, background=True):
                 request.state.device,
                 runtime,
             )
+            return public_upload(row)
         except (ValueError, KeyError, TypeError):
             raise DomainError("无效上传请求", 400)
 
@@ -617,18 +1067,23 @@ def create_app(settings, background=True):
     @app.post("/device/uploads/{uid}/complete")
     def complete(uid: str, request: Request):
         authorize_upload(uid, request)
-        return ingest.complete(uid)
+        return public_upload(ingest.complete(uid))
 
     @app.get("/api/uploads")
     def uploads():
-        return upload_rows(ingest.store.all("upload"))
+        return query_gate.uploads_all(
+            lambda: upload_rows(ingest.store.all("upload"))
+        )
 
     def upload_rows(records):
         rows = []
         for row in records:
             if row["state"] in DELETION_STATES:
                 continue
-            result = {**row, "conversion_blockers": []}
+            result = {
+                **public_upload(row),
+                "conversion_blockers": [],
+            }
             blockers = result["conversion_blockers"]
             try:
                 manifest = ingest.manifest(row)
@@ -695,14 +1150,21 @@ def create_app(settings, background=True):
 
     @app.get("/api/collections")
     def collections(summary: bool = False):
-        groups = group_uploads(visible_collection_uploads(uploads()))
-        if summary:
-            for group in groups:
-                group["uploads"] = [
-                    {k: v for k, v in row.items() if k in COLLECTION_UPLOAD_FIELDS}
-                    for row in group["uploads"]
-                ]
-        return groups
+        def legacy_loader():
+            groups = group_uploads(visible_collection_uploads(uploads()))
+            if summary:
+                for group in groups:
+                    group["uploads"] = [
+                        {
+                            key: value
+                            for key, value in row.items()
+                            if key in COLLECTION_UPLOAD_FIELDS
+                        }
+                        for row in group["uploads"]
+                    ]
+            return groups
+
+        return query_gate.collections_all(summary, legacy_loader)
 
     @app.post("/api/collections/{cid}/process", status_code=202)
     def process_collection(cid: str, body: BatchConversionRequest, request: Request):
@@ -751,7 +1213,7 @@ def create_app(settings, background=True):
             result["dataset_unavailable_reason"] = str(exc)
         return result
 
-    if embedded_enabled(settings):
+    if viewer_routes_enabled(settings):
 
         def embedded_json(payload, status_code=200):
             return JSONResponse(
@@ -783,7 +1245,10 @@ def create_app(settings, background=True):
 
         @app.post("/api/recycle/{dataset_id}/{action}")
         def embedded_recycle_change(
-            dataset_id: str, action: str, body: RecycleSelection
+            dataset_id: str,
+            action: str,
+            body: RecycleSelection,
+            request: Request,
         ):
             registered_preview(viewer_transport, dataset_id)
             if action not in {"trash", "restore", "purge"}:
@@ -794,6 +1259,7 @@ def create_app(settings, background=True):
                     action,
                     sorted(set(body.episodes)),
                     body.revision,
+                    principal=execution_principal(settings, request),
                 )
             )
 
@@ -856,25 +1322,36 @@ def create_app(settings, background=True):
                 "QUARANTINED",
             }:
                 raise DomainError("裁剪尚未完成，暂时无法预览", 409)
+            target_job_id = (
+                job["source_job_id"] if job.get("in_place") else job_id
+            )
             with runner.lock:
-                opened = viewer.open(ingest.store.get("job", job_id))
+                opened = viewer.open(ingest.store.get("job", target_job_id))
             return embedded_json({"url": opened.get("url")})
 
     @app.get("/api/jobs")
     def jobs(summary: bool = False):
-        return [
-            job_response(row, summary)
-            for row in ingest.store.all("job")
-            if row["state"] not in DELETION_STATES
-        ]
+        def legacy_loader():
+            return [
+                job_response(row, summary)
+                for row in ingest.store.all("job")
+                if row["state"] not in DELETION_STATES
+            ]
+
+        return query_gate.jobs_all(summary, legacy_loader, job_response)
 
     @app.get("/api/merge-candidates")
     def merge_candidates():
-        return runner.merges.candidates()
+        return query_gate.candidates_all(
+            "merge-candidates", runner.merges.candidates
+        )
 
     @app.get("/api/version-conversion-candidates")
     def version_conversion_candidates():
-        return runner.version_conversions.candidates()
+        return query_gate.candidates_all(
+            "version-conversion-candidates",
+            runner.version_conversions.candidates,
+        )
 
     @app.post("/api/version-conversions", status_code=202)
     def convert_version(body: VersionConversionRequest, request: Request):
@@ -900,7 +1377,7 @@ def create_app(settings, background=True):
 
     @app.get("/api/trim-candidates")
     def trim_candidates():
-        return trims.candidates()
+        return query_gate.candidates_all("trim-candidates", trims.candidates)
 
     @app.get("/api/jobs/{jid}/trim-policy")
     def trim_policy(jid: str):
@@ -1019,8 +1496,7 @@ def create_app(settings, background=True):
         ingest.store.get("job", jid)
         return [
             public_execution_record(row)
-            for row in ingest.store.all("check")
-            if row["job_id"] == jid
+            for row in ingest.store.query_records("check", equals={"job_id": jid})
         ]
 
     @app.post("/api/jobs/{jid}/analyses", status_code=202)
@@ -1045,8 +1521,9 @@ def create_app(settings, background=True):
         ingest.store.get("job", jid)
         return [
             public_execution_record(row)
-            for row in ingest.store.all("analysis")
-            if row["job_id"] == jid
+            for row in ingest.store.query_records(
+                "analysis", equals={"job_id": jid}
+            )
         ]
 
     @app.get("/api/analyses/{aid}")
@@ -1122,6 +1599,12 @@ def create_app(settings, background=True):
 
     @app.get("/api/instructions/{dataset_id}/apply/{apply_id}")
     def instruction_apply_status(dataset_id: str, apply_id: str):
+        if not apply_id or any(
+            character
+            not in "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_-"
+            for character in apply_id
+        ):
+            raise DomainError("语言指令任务编号无效", 404)
         return instruction_apply.status(dataset_id, apply_id)
 
     @app.get("/api/subtask-review/{dataset_id}/episodes/{episode}")
@@ -1134,6 +1617,7 @@ def create_app(settings, background=True):
 
     @app.post("/api/subtask-review/{dataset_id}/exports", status_code=202)
     def review_export(dataset_id: str, body: RevisionExportRequest, request: Request):
+        registered_preview(viewer_transport, dataset_id)
         accessible_job(dataset_id, request, action="导出")
         job = runner.subtask_exports.enqueue_review(
             dataset_id,
@@ -1146,6 +1630,12 @@ def create_app(settings, background=True):
 
     @app.get("/api/subtask-review/{dataset_id}/exports/{export_id}")
     def review_export_status(dataset_id: str, export_id: str):
+        if not export_id or any(
+            character
+            not in "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_-"
+            for character in export_id
+        ):
+            raise DomainError("修订导出任务编号无效", 404)
         subtask_review.resolve(dataset_id)
         job = ingest.store.get("job", export_id)
         if (
@@ -1163,7 +1653,11 @@ def create_app(settings, background=True):
 
     @app.get("/api/annotations/candidates")
     def annotation_candidates():
-        return {"datasets": annotations.candidates()}
+        return {
+            "datasets": query_gate.candidates_all(
+                "annotation-candidates", annotations.candidates
+            )
+        }
 
     @app.post("/api/annotations/models")
     def annotation_models(body: AnnotationModelsRequest):
@@ -1171,11 +1665,14 @@ def create_app(settings, background=True):
 
     @app.get("/api/annotations")
     def annotation_list():
-        rows = sorted(
-            ingest.store.all("annotation"),
-            key=lambda row: float(row.get("created_at") or 0),
-            reverse=True,
-        )
+        def legacy_loader():
+            return sorted(
+                ingest.store.all("annotation"),
+                key=lambda row: float(row.get("created_at") or 0),
+                reverse=True,
+            )
+
+        rows = query_gate.annotations_all(legacy_loader)
         return [public_execution_record(row) for row in rows]
 
     @app.post("/api/annotations", status_code=202)
@@ -1370,7 +1867,8 @@ def create_app(settings, background=True):
         }
 
     @app.post("/api/jobs/{jid}/viewer")
-    def open_viewer(jid: str):
+    def open_viewer(jid: str, request: Request):
+        accessible_job(jid, request, action="预览")
         with runner.lock:
             return viewer.open(ingest.store.get("job", jid))
 
@@ -1402,14 +1900,150 @@ def create_app(settings, background=True):
         settings, ingest, runner, datasets, annotations, slim_upload_rows, job_response
     )
     app.state.lists = lists
+    if settings.database_mode != "off":
+        from .postgres.database import (
+            ReadOnlyQueryGate,
+            make_engine,
+            make_session_factory,
+            redact_dsn,
+        )
+        from .postgres.projector import WorkbenchProjector
+        from .postgres.queries import PostgresWorkbenchQueries
+
+        if database_engine is None:
+            database_engine = make_engine(settings)
+            database_sessions = make_session_factory(database_engine)
+        postgres_queries = PostgresWorkbenchQueries(
+            database_sessions,
+            runtimes,
+            runner=runner,
+            annotations_service=annotations,
+        )
+        projector = WorkbenchProjector(
+            settings,
+            lists,
+            ingest.store,
+            database_sessions,
+            runtimes,
+            upload_rows=upload_rows,
+            subscribe=runtime_role in {"all", "scheduler"},
+        )
+        query_gate = ReadOnlyQueryGate(settings, lists, postgres_queries)
+        log.info(
+            "PostgreSQL read model enabled mode=%s dsn=%s",
+            settings.database_mode,
+            redact_dsn(settings.database_dsn()),
+        )
+
+        async def projector_loop():
+            next_periodic = 0.0
+            cycle_budget = max(
+                0.1,
+                float(
+                    getattr(
+                        settings, "database_sync_time_budget_seconds", 5.0
+                    )
+                ),
+            )
+            idle_delay = min(
+                0.25, max(0.05, settings.database_sync_seconds / 4)
+            )
+            idle_cap = min(1.0, max(0.05, settings.database_sync_seconds))
+            cycle_started = time.monotonic()
+            while not stopping.is_set():
+                did_work = False
+                failed = False
+                try:
+                    if not query_gate.ready:
+                        result = await asyncio.to_thread(
+                            projector.sync_startup, trigger="startup"
+                        )
+                        query_gate.ready = True
+                        next_periodic = (
+                            time.monotonic() + settings.database_sync_seconds
+                        )
+                        cycle_started = time.monotonic()
+                        did_work = bool(result.get("seen"))
+                    else:
+                        if projector.pending_count():
+                            await asyncio.to_thread(projector.sync_dirty)
+                            did_work = True
+                        if (
+                            projector.due_backlog()
+                            or time.monotonic() >= next_periodic
+                        ):
+                            result = await asyncio.to_thread(
+                                projector.sync_periodic, trigger="periodic"
+                            )
+                            did_work = did_work or bool(
+                                result.get("seen")
+                                or result.get("changed")
+                                or result.get("removed")
+                            )
+                            if result.get("batch_limited"):
+                                # Continue immediately with the next bounded
+                                # batch, but yield after the per-cycle budget
+                                # so foreground requests stay responsive.
+                                if (
+                                    time.monotonic() - cycle_started
+                                    >= cycle_budget
+                                ):
+                                    try:
+                                        await asyncio.wait_for(
+                                            stopping.wait(), 0.05
+                                        )
+                                    except asyncio.TimeoutError:
+                                        pass
+                                    cycle_started = time.monotonic()
+                            else:
+                                next_periodic = (
+                                    time.monotonic()
+                                    + settings.database_sync_seconds
+                                )
+                                cycle_started = time.monotonic()
+                        query_gate.ready = True
+                except Exception:
+                    failed = True
+                    log.exception("PostgreSQL read model sync failed")
+                if stopping.is_set():
+                    break
+                if failed:
+                    try:
+                        await asyncio.wait_for(stopping.wait(), idle_delay)
+                    except asyncio.TimeoutError:
+                        pass
+                    idle_delay = min(
+                        idle_cap, max(0.05, idle_delay * 2)
+                    )
+                elif did_work or projector.due_backlog():
+                    idle_delay = min(
+                        0.25, max(0.05, settings.database_sync_seconds / 4)
+                    )
+                    await asyncio.sleep(0)
+                else:
+                    try:
+                        await asyncio.wait_for(stopping.wait(), idle_delay)
+                    except asyncio.TimeoutError:
+                        pass
+                    idle_delay = min(
+                        idle_cap, max(0.05, idle_delay * 2)
+                    )
+
+    else:
+        from .postgres.database import ReadOnlyQueryGate
+
+        query_gate = ReadOnlyQueryGate(settings, lists, None)
+    app.state.query_gate = query_gate
+    app.state.projector = projector
+    app.state.database_engine = database_engine
 
     @app.get("/api/listings/robots")
     def list_robots():
-        return {"robot_types": lists.robots()}
+        return {"robot_types": query_gate.robots()}
 
     @app.get("/api/listings/status")
     def list_status(robot_type: str = Query(min_length=1, max_length=128)):
-        return lists.status(robot_type)
+        return query_gate.status(robot_type)
 
     @app.get("/api/listings/deletion-preview")
     def deletion_preview(kind: Literal["raw", "result"], id: str):
@@ -1420,7 +2054,7 @@ def create_app(settings, background=True):
         robot_type: str = Query(min_length=1, max_length=128),
         id: str = Query(min_length=1, max_length=128),
     ):
-        return lists.collection_detail(robot_type, id)
+        return query_gate.collection_detail(robot_type, id)
 
     @app.get("/api/listings/{resource}")
     def list_page(
@@ -1431,7 +2065,7 @@ def create_app(settings, background=True):
         q: str = Query(default="", max_length=2000),
         kind: Literal["raw", "result"] | None = None,
     ):
-        return lists.page(
+        return query_gate.page(
             resource, robot_type, offset=offset, limit=limit, q=q, kind=kind
         )
 

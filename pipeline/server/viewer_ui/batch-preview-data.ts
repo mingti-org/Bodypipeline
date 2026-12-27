@@ -14,7 +14,11 @@ export async function loadBatchCatalog(repoId: string): Promise<BatchCatalog> {
   const { version, info } = await getDatasetVersionAndInfo(repoId);
   const rows: Record<string, unknown>[] = [];
   if (version === "v3.0") {
-    for await (const file of iterateEpisodeMetadataFilesV3(repoId, version))
+    for await (const file of iterateEpisodeMetadataFilesV3(
+      repoId,
+      version,
+      info.total_episodes,
+    ))
       rows.push(...file);
   } else {
     const response = await fetch(

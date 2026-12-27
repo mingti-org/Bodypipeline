@@ -35,7 +35,13 @@ def main():
     )
     app = create_app(settings)
     uvicorn.run(
-        app, host=args.host, port=port, workers=1, proxy_headers=False, access_log=False
+        app,
+        host=args.host,
+        port=port,
+        workers=1,
+        proxy_headers=False,
+        access_log=False,
+        timeout_graceful_shutdown=settings.graceful_shutdown_seconds,
     )
 
 

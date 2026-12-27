@@ -23,11 +23,18 @@ import {
   type SignalSeries,
 } from "../utils/chart-model";
 
-type DataGraphProps = { data: ChartRow[][]; onChartsReady?: () => void };
+type DataGraphProps = {
+  data: ChartRow[][];
+  onChartsReady?: () => void;
+  error?: string | null;
+  loading?: boolean;
+};
 
 export const DataRecharts = React.memo(function DataRecharts({
   data,
   onChartsReady,
+  error,
+  loading,
 }: DataGraphProps) {
   const [family, setFamily] = useState("position");
   const [search, setSearch] = useState("");
@@ -66,6 +73,53 @@ export const DataRecharts = React.memo(function DataRecharts({
   useEffect(() => {
     onChartsReady?.();
   }, [onChartsReady]);
+  if (error) {
+    return (
+      <section className="signal-explorer" aria-label="关节与运动信号">
+        <header className="signal-heading">
+          <div>
+            <p className="signal-eyebrow">MOTION SIGNALS</p>
+            <h2>关节与运动信号</h2>
+          </div>
+        </header>
+        <div className="signal-empty signal-error" role="alert">
+          <strong>曲线暂不可用</strong>
+          <span>{error}</span>
+          <span>视频、播放和标注仍可独立使用；修复数据或重试后刷新。</span>
+        </div>
+      </section>
+    );
+  }
+  if (loading) {
+    return (
+      <section className="signal-explorer" aria-label="关节与运动信号">
+        <header className="signal-heading">
+          <div>
+            <p className="signal-eyebrow">MOTION SIGNALS</p>
+            <h2>关节与运动信号</h2>
+          </div>
+        </header>
+        <div className="signal-empty" role="status">
+          正在加载曲线数据…
+        </div>
+      </section>
+    );
+  }
+  if (!channels.length) {
+    return (
+      <section className="signal-explorer" aria-label="关节与运动信号">
+        <header className="signal-heading">
+          <div>
+            <p className="signal-eyebrow">MOTION SIGNALS</p>
+            <h2>关节与运动信号</h2>
+          </div>
+        </header>
+        <div className="signal-empty">
+          当前 Episode 没有可绘制的数值信号。
+        </div>
+      </section>
+    );
+  }
   if (!activeFamily) return null;
 
   return (

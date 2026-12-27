@@ -18,7 +18,7 @@ from pipeline.server.app import create_app
 from pipeline.server.checks import QualityRunner
 from pipeline.server.ingest import IngestService
 from pipeline.server.jobs import JobRunner
-from pipeline.shared.core import file_hash
+from pipeline.shared.core import DomainError, file_hash
 
 
 def wait_for(predicate, timeout=5):
@@ -502,6 +502,76 @@ def test_slurm_budget_uses_requested_cpus_instead_of_server_affinity(
     assert runner._conversion_parallelism()["video_codec_threads"] == 1
     runner.settings.slurm = {"enabled": False, "conversion_workers": 8}
     assert runner._conversion_parallelism()["video_codec_threads"] == 12
+
+
+@pytest.mark.parametrize("workers,threads", [(8, 4), (4, 8), (16, 2), (32, 1)])
+def test_conversion_parallelism_candidates_keep_the_cpu_budget(
+    runner, monkeypatch, workers, threads
+):
+    monkeypatch.setattr(
+        os, "sched_getaffinity", lambda _: set(range(192)), raising=False
+    )
+    runner.settings.slurm = {
+        "enabled": True,
+        "cpus_per_task": 32,
+        "conversion_workers": workers,
+    }
+    assert runner._conversion_parallelism() == {
+        "convert_workers": workers,
+        "video_workers": workers,
+        "video_codec_threads": threads,
+    }
+
+
+def test_conversion_parallelism_caps_a_single_small_task(runner, monkeypatch):
+    monkeypatch.setattr(
+        os, "sched_getaffinity", lambda _: set(range(192)), raising=False
+    )
+    runner.settings.slurm = {
+        "enabled": True,
+        "cpus_per_task": 4,
+        "conversion_workers": 32,
+    }
+    assert runner._conversion_parallelism() == {
+        "convert_workers": 4,
+        "video_workers": 4,
+        "video_codec_threads": 1,
+    }
+
+
+def test_load_uploads_uses_one_bulk_read_and_validates_every_id(runner):
+    calls = []
+
+    class BulkStore:
+        def get_many(self, kind, ids):
+            calls.append((kind, list(ids)))
+            if "missing" in ids:
+                raise DomainError("记录不存在", 404)
+            return [{"id": identifier} for identifier in ids]
+
+    runner.store = BulkStore()
+    assert runner._load_uploads(["b", "a"]) == [{"id": "b"}, {"id": "a"}]
+    assert calls == [("upload", ["b", "a"])]
+    with pytest.raises(DomainError):
+        runner._load_uploads(["a", "missing"])
+
+
+def test_load_uploads_falls_back_to_record_reads_on_json_store(
+    settings_factory,
+):
+    settings = settings_factory("server")
+    ingest = IngestService(settings)
+    manifest_a = manifest(settings)[0]
+    manifest_b = manifest(settings)[0]
+    manifest_b["session_id"] = "session-test-002"
+    first = ingest.create(manifest_a, "default", "")["id"]
+    second = ingest.create(manifest_b, "default", "")["id"]
+    runner = JobRunner(settings, ingest)
+    rows = runner._load_uploads([second, first])
+    assert [row["id"] for row in rows] == [second, first]
+    with pytest.raises(DomainError) as missing:
+        runner._load_uploads([first, "missing-upload"])
+    assert missing.value.code == 404
 
 
 def test_slurm_shutdown_cancels_only_the_pending_request(runner, monkeypatch, tmp_path):

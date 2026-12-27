@@ -1,0 +1,836 @@
+From: XieWeikai <xxxweikai@gmail.com>
+Subject: [PATCH] Render windowed high-rate numeric features
+
+Keep high-rate samples aligned to the episode clock. Tianji wrench windows are
+stored as [samples, components] per main row; flattening them by index would
+misalign a 200 Hz force trace with 50 Hz state/action and video. This patch
+validates provider offsets, builds separate left/right chart groups, rejects
+malformed or overlapping windows, and prevents mixed-rate groups from being
+merged by array index.
+---
+ src/app/[org]/[dataset]/[episode]/fetch-data.ts    | 109 ++++++++++++-------
+ src/components/__tests__/data-recharts-axis.test.ts |  38 ++++++
+ src/components/data-recharts.tsx                   |  25 ++-
+ src/types/dataset.types.ts                         |   6 +
+ src/utils/__tests__/windowedSeries.test.ts         | 186 +++++++++++++++++++++
+ src/utils/parquetUtils.ts                          |   4 +
+ src/utils/windowedSeries.ts                        | 293 +++++++++++++++++++++
+ 7 files changed, 634 insertions(+), 27 deletions(-)
+
+diff --git a/src/app/[org]/[dataset]/[episode]/fetch-data.ts b/src/app/[org]/[dataset]/[episode]/fetch-data.ts
+index d26dc02..d121a94 100644
+--- a/src/app/[org]/[dataset]/[episode]/fetch-data.ts
++++ b/src/app/[org]/[dataset]/[episode]/fetch-data.ts
+@@ -15,6 +15,11 @@ import {
+   processChartDataGroups,
+   groupRowBySuffix,
+ } from "@/utils/dataProcessing";
++import {
++  buildWindowedChartGroups,
++  isWindowedSeriesFeature,
++  type WindowedChartRow,
++} from "@/utils/windowedSeries";
+ import {
+   buildV3VideoPath,
+   buildV3DataPath,
+@@ -190,6 +195,46 @@ function evenlySampleArray<T>(items: T[], maxCount: number): T[] {
+   return evenlySampleIndices(items.length, maxCount).map((idx) => items[idx]);
+ }
+ 
++function buildWindowedGroups(
++  rows: Record<string, unknown>[],
++  info: DatasetMetadata,
++  maxPoints: number,
++): {
++  groups: WindowedChartRow[][];
++  successfulKeys: Set<string>;
++} {
++  const groups: WindowedChartRow[][] = [];
++  const successfulKeys = new Set<string>();
++  for (const [key, feature] of Object.entries(info.features)) {
++    if (!isWindowedSeriesFeature(feature, key)) continue;
++    const result = buildWindowedChartGroups(key, feature, rows, maxPoints);
++    if (result.error) {
++      console.warn(result.error);
++      continue;
++    }
++    successfulKeys.add(key);
++    groups.push(...result.groups);
++  }
++  return { groups, successfulKeys };
++}
++
++function v3ChartDuration(
++  episodeMetadata: EpisodeMetadataV3 | undefined,
++): number {
++  return episodeMetadata
++    ? (episodeMetadata.video_to_timestamp || 30) -
++        (episodeMetadata.video_from_timestamp || 0)
++    : 30;
++}
++
++function v3ChartTimestamp(
++  index: number,
++  length: number,
++  episodeMetadata: EpisodeMetadataV3 | undefined,
++): number {
++  return (index / Math.max(length - 1, 1)) * v3ChartDuration(episodeMetadata);
++}
++
+ function toFiniteNumber(value: unknown): number | null {
+   if (typeof value === "number") {
+     return Number.isFinite(value) ? value : null;
+@@ -542,6 +587,9 @@ async function getEpisodeDataV2(
+         ["float32", "int32"].includes(value.dtype) && value.shape.length === 1,
+     )
+     .map(([key, { shape }]) => ({ key, length: shape[0] }));
++  const windowedFeatureKeys = Object.entries(info.features)
++    .filter(([key, feature]) => isWindowedSeriesFeature(feature, key))
++    .map(([key]) => key);
+ 
+   // Exclude specific columns
+   const excludedColumns = EXCLUDED_COLUMNS.V2 as readonly string[];
+@@ -593,6 +641,7 @@ async function getEpisodeDataV2(
+       "language_persistent",
+       "language_events",
+       ...filteredColumns.map((c) => c.key),
++      ...windowedFeatureKeys,
+     ]),
+   );
+   const allData = await readParquetAsObjects(arrayBuffer, parquetColumns);
+@@ -695,6 +744,7 @@ async function getEpisodeDataV2(
+     return obj;
+   });
+   const sampledChartData = evenlySampleArray(chartData, MAX_EPISODE_POINTS);
++  const windowed = buildWindowedGroups(allData, info, MAX_EPISODE_POINTS);
+ 
+   // List of columns that are ignored (e.g., 2D or 3D data)
+   const ignoredColumns = Object.entries(info.features)
+@@ -702,7 +752,8 @@ async function getEpisodeDataV2(
+       ([, value]) =>
+         ["float32", "int32"].includes(value.dtype) && value.shape.length > 1,
+     )
+-    .map(([key]) => key);
++    .map(([key]) => key)
++    .filter((key) => !windowed.successfulKeys.has(key));
+ 
+   // Process chart data into organized groups using utility function
+   const chartGroups = processChartDataGroups(seriesNames, sampledChartData);
+@@ -712,17 +763,20 @@ async function getEpisodeDataV2(
+       ? sampledChartData[sampledChartData.length - 1].timestamp
+       : 0;
+ 
+-  const chartDataGroups = chartGroups.map((group) =>
+-    sampledChartData.map((row) => {
+-      const grouped = groupRowBySuffix(pick(row, [...group, "timestamp"]));
+-      // Ensure timestamp is always a number at the top level
+-      return {
+-        ...grouped,
+-        timestamp:
+-          typeof grouped.timestamp === "number" ? grouped.timestamp : 0,
+-      };
+-    }),
+-  );
++  const chartDataGroups = [
++    ...chartGroups.map((group) =>
++      sampledChartData.map((row) => {
++        const grouped = groupRowBySuffix(pick(row, [...group, "timestamp"]));
++        // Ensure timestamp is always a number at the top level
++        return {
++          ...grouped,
++          timestamp:
++            typeof grouped.timestamp === "number" ? grouped.timestamp : 0,
++        };
++      }),
++    ),
++    ...windowed.groups,
++  ];
+ 
+   return {
+     datasetInfo,
+@@ -858,6 +912,9 @@ async function loadEpisodeDataV3(
+             return isNumericOrBool && feature.shape.length <= 1;
+           })
+           .map(([key]) => key),
++        ...Object.entries(info.features)
++          .filter(([key, feature]) => isWindowedSeriesFeature(feature, key))
++          .map(([key]) => key),
+       ]),
+     );
+     // Extract the episode-specific data slice
+@@ -927,6 +984,14 @@ async function loadEpisodeDataV3(
+     // Convert to the same format as v2.x for compatibility with existing chart code
+     const { chartDataGroups, flatChartData, ignoredColumns } =
+       processEpisodeDataForCharts(episodeData, info, episodeMetadata);
++    const windowed = buildWindowedGroups(
++      episodeRows.map((row, index) => ({
++        ...row,
++        timestamp: v3ChartTimestamp(index, episodeRows.length, episodeMetadata),
++      })),
++      info,
++      MAX_EPISODE_POINTS,
++    );
+ 
+     // Prefer the authoritative `tasks` list on the episode's own metadata
+     // (v3.0 stores it as list[str] — see lerobot dataset_metadata.save_episode).
+@@ -1004,9 +1069,11 @@ async function loadEpisodeDataV3(
+     }
+ 
+     return {
+-      chartDataGroups,
++      chartDataGroups: [...chartDataGroups, ...windowed.groups],
+       flatChartData,
+-      ignoredColumns,
++      ignoredColumns: ignoredColumns.filter(
++        (key) => !windowed.successfulKeys.has(key),
++      ),
+       task,
+       languageAtoms: extractLanguageAtoms(episodeRows),
+       frameTimestamps,
+@@ -1219,15 +1286,11 @@ function processEpisodeDataForCharts(
+ 
+     // Add timestamp aligned with video timing
+     // For v3.0, we need to map the episode data index to the actual video duration
+-    let videoDuration = episodeData.length; // Fallback to data length
+-    if (episodeMetadata) {
+-      // Use actual video segment duration if available
+-      videoDuration =
+-        (episodeMetadata.video_to_timestamp || 30) -
+-        (episodeMetadata.video_from_timestamp || 0);
+-    }
+-    obj["timestamp"] =
+-      (index / Math.max(episodeData.length - 1, 1)) * videoDuration;
++    obj["timestamp"] = v3ChartTimestamp(
++      index,
++      episodeData.length,
++      episodeMetadata,
++    );
+ 
+     // Add all data columns using hierarchical naming
+     if (row && typeof row === "object") {
+diff --git a/src/components/__tests__/data-recharts-axis.test.ts b/src/components/__tests__/data-recharts-axis.test.ts
+new file mode 100644
+index 0000000..5be02d8
+--- /dev/null
++++ b/src/components/__tests__/data-recharts-axis.test.ts
+@@ -0,0 +1,38 @@
++import { describe, expect, test } from "bun:test";
++import type { ChartRow } from "@/app/[org]/[dataset]/[episode]/fetch-data";
++import { groupsShareTimeAxis } from "@/components/data-recharts";
++
++describe("groupsShareTimeAxis", () => {
++  test("allows equal-resolution groups with identical timestamps", () => {
++    const first: ChartRow[] = [
++      { timestamp: 0, state: 1 },
++      { timestamp: 0.02, state: 2 },
++    ];
++    const second: ChartRow[] = [
++      { timestamp: 0, action: 1 },
++      { timestamp: 0.02, action: 2 },
++    ];
++    expect(groupsShareTimeAxis([first, second])).toBe(true);
++  });
++
++  test("rejects 50 Hz and 200 Hz groups before index-based merging", () => {
++    const main: ChartRow[] = [
++      { timestamp: 0, state: 1 },
++      { timestamp: 0.02, state: 2 },
++    ];
++    const wrench: ChartRow[] = Array.from({ length: 8 }, (_, index) => ({
++      timestamp: -0.015 + index * 0.005,
++      force: index,
++    }));
++    expect(groupsShareTimeAxis([main, wrench])).toBe(false);
++  });
++
++  test("rejects equal-length groups whose clocks differ", () => {
++    expect(
++      groupsShareTimeAxis([
++        [{ timestamp: 0 }, { timestamp: 0.02 }],
++        [{ timestamp: 0 }, { timestamp: 0.021 }],
++      ]),
++    ).toBe(false);
++  });
++});
+diff --git a/src/components/data-recharts.tsx b/src/components/data-recharts.tsx
+index 06e37f7..2cd98dd 100644
+--- a/src/components/data-recharts.tsx
++++ b/src/components/data-recharts.tsx
+@@ -65,25 +65,42 @@ function mergeGroups(data: ChartRow[][]): ChartRow[] {
+   return merged;
+ }
+ 
++export function groupsShareTimeAxis(data: ChartRow[][]): boolean {
++  if (data.length <= 1) return true;
++  const reference = data[0];
++  return data.every(
++    (group) =>
++      group.length === reference.length &&
++      group.every(
++        (row, index) => row.timestamp === reference[index]?.timestamp,
++      ),
++  );
++}
++
+ export const DataRecharts = React.memo(
+   ({ data, onChartsReady }: DataGraphProps) => {
+     const [hoveredTime, setHoveredTime] = useState<number | null>(null);
+     const [expanded, setExpanded] = useState(false);
++    const canCombine = groupsShareTimeAxis(data);
+ 
+     useEffect(() => {
+       if (typeof onChartsReady === "function") onChartsReady();
+     }, [onChartsReady]);
+ 
++    useEffect(() => {
++      if (!canCombine && expanded) setExpanded(false);
++    }, [canCombine, expanded]);
++
+     const combinedData = useMemo(
+-      () => (expanded ? mergeGroups(data) : []),
+-      [data, expanded],
++      () => (expanded && canCombine ? mergeGroups(data) : []),
++      [data, expanded, canCombine],
+     );
+ 
+     if (!Array.isArray(data) || data.length === 0) return null;
+ 
+     return (
+       <div>
+-        {data.length > 1 && (
++        {data.length > 1 && canCombine && (
+           <div className="flex justify-end mb-2">
+             <button
+               onClick={() => setExpanded((v) => !v)}
+@@ -125,7 +142,7 @@ export const DataRecharts = React.memo(
+           </div>
+         )}
+ 
+-        {expanded ? (
++        {expanded && canCombine ? (
+           <SingleDataGraph
+             data={combinedData}
+             hoveredTime={hoveredTime}
+diff --git a/src/types/dataset.types.ts b/src/types/dataset.types.ts
+index c19d9e6..3a29c86 100644
+--- a/src/types/dataset.types.ts
++++ b/src/types/dataset.types.ts
+@@ -29,6 +29,12 @@ export interface NumericFeature {
+   shape: number[];
+   names: string[] | { motors: string[] } | { [key: string]: string[] } | null;
+   fps?: number;
++  /** Samples per LeRobot row when this is a windowed high-rate feature. */
++  sampling_rate_hz?: number;
++  /** Inner-sample time offsets relative to the main row timestamp, in seconds. */
++  sample_offsets_seconds?: number[];
++  window_anchor?: string;
++  component_names?: string[];
+ }
+ 
+ // Boolean feature
+diff --git a/src/utils/__tests__/windowedSeries.test.ts b/src/utils/__tests__/windowedSeries.test.ts
+new file mode 100644
+index 0000000..e852044
+--- /dev/null
++++ b/src/utils/__tests__/windowedSeries.test.ts
+@@ -0,0 +1,186 @@
++import { describe, expect, test } from "bun:test";
++import {
++  buildWindowedChartGroups,
++  isWindowedSeriesFeature,
++  type NumericFeatureLike,
++} from "@/utils/windowedSeries";
++
++const componentNames = [
++  "left_flange_fx_N",
++  "left_flange_fy_N",
++  "left_flange_fz_N",
++  "left_flange_tx_Nm",
++  "left_flange_ty_Nm",
++  "left_flange_tz_Nm",
++  "right_flange_fx_N",
++  "right_flange_fy_N",
++  "right_flange_fz_N",
++  "right_flange_tx_Nm",
++  "right_flange_ty_Nm",
++  "right_flange_tz_Nm",
++];
++
++function wrenchFeature(samples = 4): NumericFeatureLike {
++  return {
++    dtype: "float32",
++    shape: [samples, 12],
++    names: null,
++    sampling_rate_hz: 50 * samples,
++    sample_offsets_seconds: Array.from(
++      { length: samples },
++      (_, index) => (index - samples + 1) / (50 * samples),
++    ),
++    window_anchor: "last_sample",
++    component_names: componentNames,
++  };
++}
++
++function samples(rows: number, perRow: number): number[][][] {
++  return Array.from({ length: rows }, (_, row) =>
++    Array.from({ length: perRow }, (_, sample) =>
++      componentNames.map((_, component) => row * 100 + sample * 10 + component),
++    ),
++  );
++}
++
++describe("windowedSeries", () => {
++  test("expands 50/200 windows onto a continuous left/right time axis", () => {
++    const rows = Array.from({ length: 4 }, (_, index) => ({
++      timestamp: index / 50,
++      "observation.wrench_windows": samples(4, 4)[index],
++    }));
++    const result = buildWindowedChartGroups(
++      "observation.wrench_windows",
++      wrenchFeature(),
++      rows,
++      4000,
++    );
++
++    expect(result.error).toBeUndefined();
++    expect(result.groups).toHaveLength(2);
++    expect(result.groups[0]).toHaveLength(16);
++    expect(result.groups[0][0].timestamp).toBeCloseTo(-0.015, 6);
++    expect(result.groups[0][4].timestamp).toBeCloseTo(0.005, 6);
++    expect(result.groups[0].at(-1)?.timestamp).toBeCloseTo(0.06, 6);
++    expect(result.groups[1][0].timestamp).toBeCloseTo(-0.015, 6);
++
++    const leftFirst = result.groups[0][0][
++      "observation.wrench_windows.left · 200 Hz"
++    ] as Record<string, number>;
++    const rightFirst = result.groups[1][0][
++      "observation.wrench_windows.right · 200 Hz"
++    ] as Record<string, number>;
++    expect(leftFirst.fx_N).toBe(0);
++    expect(rightFirst.fx_N).toBe(6);
++  });
++
++  test("supports [20,12] at 1000 Hz", () => {
++    const feature = wrenchFeature(20);
++    const rows = [
++      { timestamp: 0, "observation.wrench_windows": samples(1, 20)[0] },
++    ];
++    const result = buildWindowedChartGroups(
++      "observation.wrench_windows",
++      feature,
++      rows,
++      4000,
++    );
++    expect(result.groups[0]).toHaveLength(20);
++    expect(
++      result.groups[0][1].timestamp - result.groups[0][0].timestamp,
++    ).toBeCloseTo(0.001, 6);
++  });
++
++  test("display decimation preserves endpoints and component extrema", () => {
++    const rows = Array.from({ length: 1000 }, (_, index) => ({
++      timestamp: index / 50,
++      "observation.wrench_windows": [
++        [
++          index === 127 ? 999 : 0,
++          index === 521 ? -777 : 0,
++          0,
++          0,
++          0,
++          0,
++          0,
++          0,
++          0,
++          0,
++          0,
++          0,
++        ],
++        new Array(12).fill(0),
++        new Array(12).fill(0),
++        new Array(12).fill(0),
++      ],
++    }));
++    const result = buildWindowedChartGroups(
++      "observation.wrench_windows",
++      wrenchFeature(),
++      rows,
++      400,
++    );
++    expect(result.decimated).toBe(true);
++    const left = result.groups[0];
++    const fx = left
++      .map((row) => {
++        const group = row["observation.wrench_windows.left · 200 Hz"] as Record<
++          string,
++          number
++        >;
++        return group.fx_N;
++      })
++      .filter((value) => value != null);
++    expect(Math.max(...fx)).toBe(999);
++    expect(Math.min(...fx)).toBe(0);
++    expect(left[0].timestamp).toBeCloseTo(-0.015, 6);
++    expect(left.at(-1)?.timestamp).toBeCloseTo(19.98, 6);
++  });
++
++  test("rejects malformed metadata without inventing samples", () => {
++    const result = buildWindowedChartGroups(
++      "observation.wrench_windows",
++      { ...wrenchFeature(), sample_offsets_seconds: [-0.01, -0.005, 0] },
++      [{ timestamp: 0, "observation.wrench_windows": samples(1, 4)[0] }],
++      4000,
++    );
++    expect(result.groups).toEqual([]);
++    expect(result.error).toMatch(/sample_offsets_seconds/);
++  });
++
++  test("rejects overlapping or duplicate flattened timestamps", () => {
++    const data = samples(2, 4);
++    const feature = {
++      ...wrenchFeature(),
++      sample_offsets_seconds: [-0.015, -0.01, -0.005, 0],
++    };
++    const result = buildWindowedChartGroups(
++      "observation.wrench_windows",
++      feature,
++      [
++        { timestamp: 0, "observation.wrench_windows": data[0] },
++        { timestamp: 0, "observation.wrench_windows": data[1] },
++      ],
++      4000,
++    );
++    expect(result.error).toMatch(/重复或回退/);
++  });
++
++  test("only advertises windowed metadata for known 2D numeric features", () => {
++    expect(
++      isWindowedSeriesFeature(wrenchFeature(), "observation.wrench_windows"),
++    ).toBe(true);
++    expect(
++      isWindowedSeriesFeature(
++        { dtype: "float32", shape: [4, 12] },
++        "arbitrary.matrix",
++      ),
++    ).toBe(false);
++    expect(
++      isWindowedSeriesFeature(
++        { dtype: "float32", shape: [4, 12] },
++        "observation.wrench_windows",
++      ),
++    ).toBe(true);
++  });
++});
+diff --git a/src/utils/parquetUtils.ts b/src/utils/parquetUtils.ts
+index 82ed79c..ff502f3 100644
+--- a/src/utils/parquetUtils.ts
++++ b/src/utils/parquetUtils.ts
+@@ -27,6 +27,10 @@ export interface DatasetMetadata {
+       shape: number[];
+       names: string[] | Record<string, unknown> | null;
+       info?: Record<string, unknown>;
++      sampling_rate_hz?: number;
++      sample_offsets_seconds?: number[];
++      window_anchor?: string;
++      component_names?: string[];
+     }
+   >;
+ }
+diff --git a/src/utils/windowedSeries.ts b/src/utils/windowedSeries.ts
+new file mode 100644
+index 0000000..21af25d
+--- /dev/null
++++ b/src/utils/windowedSeries.ts
+@@ -0,0 +1,293 @@
++/**
++ * Convert windowed numeric features into timestamped chart rows.
++ *
++ * The provider stores high-rate samples inside each main-frame row. The outer
++ * timestamp remains the episode clock; sample_offsets_seconds places each
++ * inner sample on that same clock without interpolation or frame-rate changes.
++ */
++
++export type NumericFeatureLike = {
++  dtype: string;
++  shape: number[];
++  names?: string[] | Record<string, unknown> | null;
++  sampling_rate_hz?: number;
++  sample_offsets_seconds?: number[];
++  window_anchor?: string;
++  component_names?: string[];
++};
++
++export type WindowedChartRow = Record<string, number | Record<string, number>>;
++
++export type WindowedChartResult = {
++  groups: WindowedChartRow[][];
++  decimated: boolean;
++  error?: never;
++};
++
++export type WindowedChartFailure = {
++  groups: [];
++  decimated: false;
++  error: string;
++};
++
++type ComponentGroup = {
++  label: string;
++  components: Array<{ name: string; index: number }>;
++};
++
++type ParsedSpec = {
++  samplesPerRow: number;
++  componentCount: number;
++  rateHz: number;
++  offsets: number[];
++  groups: ComponentGroup[];
++};
++
++const NUMERIC_DTYPES = new Set([
++  "float32",
++  "float64",
++  "int8",
++  "int16",
++  "int32",
++  "int64",
++  "uint8",
++  "uint16",
++  "uint32",
++  "uint64",
++]);
++
++const COMPONENT_SUFFIX = /^(.+?)_(fx|fy|fz|tx|ty|tz)_(N|Nm)$/;
++
++function finiteNumber(value: unknown): number | null {
++  if (typeof value === "number") return Number.isFinite(value) ? value : null;
++  if (typeof value === "bigint") return Number(value);
++  return null;
++}
++
++function validRate(value: unknown): value is number {
++  return typeof value === "number" && Number.isFinite(value) && value > 0;
++}
++
++function parseFeature(
++  key: string,
++  feature: NumericFeatureLike,
++): ParsedSpec | string {
++  if (!NUMERIC_DTYPES.has(feature.dtype.toLowerCase())) {
++    return "dtype 不是数值类型";
++  }
++  if (feature.shape.length !== 2) return "不是二维窗口 feature";
++
++  const [samplesPerRow, componentCount] = feature.shape;
++  if (
++    !Number.isInteger(samplesPerRow) ||
++    samplesPerRow < 1 ||
++    !Number.isInteger(componentCount) ||
++    componentCount < 1
++  ) {
++    return "窗口 shape 必须是正整数 [samples, components]";
++  }
++  if (!validRate(feature.sampling_rate_hz)) {
++    return "缺少有效的 sampling_rate_hz";
++  }
++
++  let offsets = feature.sample_offsets_seconds;
++  if (samplesPerRow === 1 && offsets == null) offsets = [0];
++  if (!Array.isArray(offsets) || offsets.length !== samplesPerRow) {
++    return "sample_offsets_seconds 长度必须等于窗口 samples";
++  }
++  if (!offsets.every((value) => Number.isFinite(value))) {
++    return "sample_offsets_seconds 必须是有限数值";
++  }
++  for (let index = 1; index < offsets.length; index += 1) {
++    if (offsets[index] <= offsets[index - 1]) {
++      return "sample_offsets_seconds 必须严格递增";
++    }
++  }
++
++  const suppliedNames = feature.component_names;
++  if (suppliedNames != null && suppliedNames.length !== componentCount) {
++    return "component_names 长度必须等于 components";
++  }
++  const componentNames =
++    suppliedNames ??
++    Array.from({ length: componentCount }, (_, i) => `channel_${i}`);
++
++  const grouped = new Map<string, ComponentGroup>();
++  componentNames.forEach((name, index) => {
++    const match = COMPONENT_SUFFIX.exec(name);
++    const owner = match?.[1] ?? "value";
++    const displayOwner = owner.replace(/_flange$/, "");
++    const shortName = match ? `${match[2]}_${match[3]}` : name;
++    const label =
++      componentNames.some((candidate) => COMPONENT_SUFFIX.test(candidate)) &&
++      new Set(
++        componentNames.map(
++          (candidate) => COMPONENT_SUFFIX.exec(candidate)?.[1],
++        ),
++      ).size > 1
++        ? `${key}.${displayOwner} · ${feature.sampling_rate_hz} Hz`
++        : `${key} · ${feature.sampling_rate_hz} Hz`;
++    const group = grouped.get(label) ?? { label, components: [] };
++    group.components.push({ name: shortName, index });
++    grouped.set(label, group);
++  });
++
++  return {
++    samplesPerRow,
++    componentCount,
++    rateHz: feature.sampling_rate_hz,
++    offsets,
++    groups: [...grouped.values()],
++  };
++}
++
++function selectExtrema(
++  values: number[][],
++  maxPoints: number,
++): { indices: number[]; decimated: boolean } {
++  const length = values.length;
++  if (length <= maxPoints) {
++    return {
++      indices: Array.from({ length }, (_, index) => index),
++      decimated: false,
++    };
++  }
++
++  const width = values[0]?.length ?? 1;
++  const buckets = Math.max(
++    1,
++    Math.floor(Math.max(0, maxPoints - 2) / (width * 2)),
++  );
++  const selected = new Set<number>([0, length - 1]);
++
++  for (let bucket = 0; bucket < buckets; bucket += 1) {
++    const start = Math.floor((bucket * length) / buckets);
++    const end = Math.floor(((bucket + 1) * length) / buckets);
++    for (let component = 0; component < width; component += 1) {
++      let minimumIndex = -1;
++      let maximumIndex = -1;
++      let minimum = Infinity;
++      let maximum = -Infinity;
++      for (let index = start; index < end; index += 1) {
++        const value = values[index]?.[component];
++        if (!Number.isFinite(value)) continue;
++        if (value < minimum) {
++          minimum = value;
++          minimumIndex = index;
++        }
++        if (value > maximum) {
++          maximum = value;
++          maximumIndex = index;
++        }
++      }
++      if (minimumIndex >= 0) selected.add(minimumIndex);
++      if (maximumIndex >= 0) selected.add(maximumIndex);
++    }
++  }
++
++  return {
++    indices: [...selected].sort((a, b) => a - b),
++    decimated: true,
++  };
++}
++
++/** Build left/right (or other component-owner) groups from one [N,D] feature. */
++export function buildWindowedChartGroups(
++  key: string,
++  feature: NumericFeatureLike,
++  rows: Record<string, unknown>[],
++  maxPoints: number,
++): WindowedChartResult | WindowedChartFailure {
++  const parsed = parseFeature(key, feature);
++  if (typeof parsed === "string") {
++    return { groups: [], decimated: false, error: `${key}: ${parsed}` };
++  }
++  if (rows.length === 0) {
++    return { groups: [], decimated: false };
++  }
++
++  const times: number[] = [];
++  const values: number[][] = [];
++  for (let rowIndex = 0; rowIndex < rows.length; rowIndex += 1) {
++    const mainTime = finiteNumber(rows[rowIndex].timestamp);
++    if (mainTime == null) {
++      return {
++        groups: [],
++        decimated: false,
++        error: `${key}: 第 ${rowIndex} 行缺少有效 timestamp`,
++      };
++    }
++    const window = rows[rowIndex][key];
++    if (!Array.isArray(window) || window.length !== parsed.samplesPerRow) {
++      return {
++        groups: [],
++        decimated: false,
++        error: `${key}: 第 ${rowIndex} 行窗口 shape 与 info.json 不一致`,
++      };
++    }
++    for (
++      let sampleIndex = 0;
++      sampleIndex < parsed.samplesPerRow;
++      sampleIndex += 1
++    ) {
++      const sample = window[sampleIndex];
++      if (!Array.isArray(sample) || sample.length !== parsed.componentCount) {
++        return {
++          groups: [],
++          decimated: false,
++          error: `${key}: 第 ${rowIndex}/${sampleIndex} 个样本 shape 不一致`,
++        };
++      }
++      const numeric = sample.map(finiteNumber);
++      if (numeric.some((value) => value == null)) {
++        return {
++          groups: [],
++          decimated: false,
++          error: `${key}: 第 ${rowIndex}/${sampleIndex} 个样本含非有限数值`,
++        };
++      }
++      const time = mainTime + parsed.offsets[sampleIndex];
++      if (times.length > 0 && time <= times[times.length - 1]) {
++        return {
++          groups: [],
++          decimated: false,
++          error: `${key}: 展开后时间戳重复或回退，拒绝把重叠窗口拼成假时间轴`,
++        };
++      }
++      times.push(time);
++      values.push(numeric as number[]);
++    }
++  }
++
++  const selection = selectExtrema(values, maxPoints);
++  const groupRows = new Map<string, WindowedChartRow[]>(
++    parsed.groups.map((group) => [group.label, []]),
++  );
++  for (const index of selection.indices) {
++    for (const group of parsed.groups) {
++      const nested: Record<string, number> = {};
++      for (const component of group.components) {
++        nested[component.name] = values[index][component.index];
++      }
++      groupRows
++        .get(group.label)
++        ?.push({ timestamp: times[index], [group.label]: nested });
++    }
++  }
++
++  return {
++    groups: parsed.groups.map((group) => groupRows.get(group.label) ?? []),
++    decimated: selection.decimated,
++  };
++}
++
++/** True only for numeric 2D features that carry explicit window metadata. */
++export function isWindowedSeriesFeature(
++  feature: NumericFeatureLike,
++  key?: string,
++): boolean {
++  if (!NUMERIC_DTYPES.has(feature.dtype.toLowerCase())) return false;
++  if (feature.shape.length !== 2) return false;
++  if (validRate(feature.sampling_rate_hz)) return true;
++  return key === "observation.wrench_windows";
++}

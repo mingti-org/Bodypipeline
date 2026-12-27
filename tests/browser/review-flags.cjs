@@ -24,9 +24,22 @@ async function main() {
       {
         name: "fixtures",
         setup(build) {
+          build.onResolve({ filter: /^next\/link$/ }, () => ({
+            path: path.resolve(ui, "../viewer_frontend/app/shims/next-link.tsx"),
+          }));
+          build.onResolve({ filter: /^next\/navigation$/ }, () => ({
+            path: path.resolve(
+              ui,
+              "../viewer_frontend/app/shims/next-navigation.ts",
+            ),
+          }));
           build.onResolve({ filter: /^@\// }, ({ path: name }) => ({
             path: /flagged-episodes-context/.test(name)
               ? path.join(ui, "review-flags-context.tsx")
+              : /components\/episode-rating/.test(name)
+                ? path.join(ui, "episode-rating.tsx")
+                : /components\/sidebar-resize/.test(name)
+                  ? path.join(ui, "sidebar-resize.tsx")
               : /batch-preview-model/.test(name)
                 ? path.join(ui, "batch-preview-model.ts")
                 : /review-flags-store/.test(name)

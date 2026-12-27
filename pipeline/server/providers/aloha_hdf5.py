@@ -349,6 +349,11 @@ class AlohaHDF5Provider:
                 feature["units"] = units
         atomic_json(info_path, info)
 
+    def patched_dataset_paths(
+        self, profile: dict, *, synthetic: bool = False
+    ) -> list[str]:
+        return [] if synthetic else ["meta/info.json"]
+
     def lineage_metadata(self, profile: dict) -> dict:
         return {
             "provider": self.id,

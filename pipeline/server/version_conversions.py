@@ -184,16 +184,21 @@ class VersionConversionRunner:
                     ),
                 }
             )
-            for row in self.store.all("job"):
-                if row.get("key") == key and row["state"] not in {
+            existing = self.store.query_records(
+                "job",
+                equals={"key": key},
+                exclude_states={
                     "FAILED",
                     "INTERRUPTED",
                     "BLOCKED",
                     "DELETING",
                     "DELETE_FAILED",
                     "DELETED",
-                }:
-                    return row
+                },
+                limit=1,
+            )
+            if existing:
+                return existing[0]
             job = {
                 "id": str(uuid.uuid4()),
                 "key": key,

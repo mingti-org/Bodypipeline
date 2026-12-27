@@ -60,6 +60,28 @@ def test_shared_upload_resume_commit_and_crash_recovery(
     assert not list((s.root / "raw").iterdir())
 
 
+def test_detached_data_root_resolves_recorded_raw_path(
+    settings_factory, tmp_path
+):
+    source = shared_settings(settings_factory, tmp_path)
+    ingest = IngestService(source)
+    m, data = manifest(source)
+    row = ingest.create(m, "default", "")
+    ingest.chunk(row["id"], 0, 0, hashlib.sha256(data).hexdigest(), data)
+    committed = ingest.complete(row["id"])
+
+    detached_root = tmp_path / "detached"
+    detached_root.mkdir()
+    detached = settings_factory(
+        "server", root=source.root, data_root=detached_root
+    )
+    remote = IngestService(detached)
+    row = remote.store.get("upload", row["id"])
+    assert not remote.final_dir(row).exists()
+    assert remote.root(row) == Path(committed["raw_path"]).parent
+    assert remote.manifest(row, fresh=True) == m
+
+
 @pytest.mark.parametrize(
     "kind", [None, "../other", "/tmp", "a/b", "..", "a\\b", "x" * 65, 1]
 )

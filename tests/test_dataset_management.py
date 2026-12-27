@@ -439,3 +439,67 @@ def test_management_listing_does_not_hold_upload_or_job_admission_locks(
         )
         assert response.status_code == 200
     assert acquired == [True, True]
+
+
+def test_management_snapshot_filters_deleted_and_finished_records(
+    settings_factory,
+):
+    app = create_app(settings_factory("server"), background=False)
+    job, _path = seed_result(app)
+    store = app.state.ingest.store
+    store.put(
+        "job",
+        "deleted",
+        {"id": "deleted", "created_at": 2, "state": "DELETED"},
+    )
+    store.put(
+        "job",
+        "immutable-deleted",
+        {
+            "id": "immutable-deleted",
+            "created_at": 3,
+            "state": "DELETED",
+            "immutable_delivery": True,
+        },
+    )
+    store.put(
+        "upload",
+        "deleted-upload",
+        {"id": "deleted-upload", "created_at": 1, "state": "DELETED"},
+    )
+    for kind in ("check", "analysis", "annotation"):
+        store.put(
+            kind,
+            "running",
+            {"id": "running", "created_at": 1, "state": "RUNNING"},
+        )
+        store.put(
+            kind,
+            "finished",
+            {"id": "finished", "created_at": 2, "state": "COMPLETED"},
+        )
+    for identifier, state in (
+        ("done-delete", "COMPLETED"),
+        ("live-delete", "QUEUED"),
+    ):
+        store.put(
+            "dataset_deletion",
+            identifier,
+            {"id": identifier, "created_at": 1, "state": state},
+        )
+
+    snapshot = app.state.datasets._snapshot()
+    assert {row["id"] for row in snapshot["job"]} == {
+        job["id"],
+        "immutable-deleted",
+    }
+    assert snapshot["upload"] == []
+    for kind in ("check", "analysis", "annotation"):
+        assert [row["id"] for row in snapshot[kind]] == ["running"]
+    assert {row["id"] for row in snapshot["dataset_deletion"]} == {
+        "done-delete",
+        "live-delete",
+    }
+
+    active = app.state.datasets._snapshot(include_completed_deletions=False)
+    assert [row["id"] for row in active["dataset_deletion"]] == ["live-delete"]

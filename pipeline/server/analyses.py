@@ -72,15 +72,18 @@ class AnalysisRunner:
     def recover(self):
         """A restart cannot resume a subprocess; keep the record honest."""
 
-        for row in self.store.all("analysis"):
-            if row["state"] in {QUEUED, RUNNING}:
-                self.save(
-                    row,
-                    state=INTERRUPTED,
-                    stage="分析已中断",
-                    error="Server 重启；可重新提交分析",
-                    finished_at=now(),
-                )
+        for row in self.store.query_records(
+            "analysis", states={QUEUED, RUNNING}
+        ):
+            if row["state"] == RUNNING and hasattr(self.store, "claim_work"):
+                continue
+            self.save(
+                row,
+                state=INTERRUPTED,
+                stage="分析已中断",
+                error="Server 重启；可重新提交分析",
+                finished_at=now(),
+            )
 
     # ---------------------------------------------------------------- settings
     def available(self) -> tuple[bool, str]:
@@ -146,9 +149,8 @@ class AnalysisRunner:
     # ------------------------------------------------------------------ budget
     def _task_spend(self, jid: str) -> float:
         total = 0.0
-        for row in self.store.all("analysis"):
-            if row.get("job_id") == jid:
-                total += float(row.get("cost_usd") or 0.0)
+        for row in self.store.query_records("analysis", equals={"job_id": jid}):
+            total += float(row.get("cost_usd") or 0.0)
         return total
 
     def _daily_spend(self) -> float:
@@ -158,14 +160,10 @@ class AnalysisRunner:
         total = 0.0
         # Automatic annotation and content analysis share one daily allowance.
         for kind in ("analysis", "annotation"):
-            for row in self.store.all(kind):
+            for row in self.store.query_records(kind, since=midnight):
                 if float(row.get("cost_usd") or 0.0) <= 0:
                     continue
-                if (
-                    float(row.get("finished_at") or row.get("created_at") or 0)
-                    >= midnight
-                ):
-                    total += float(row["cost_usd"])
+                total += float(row["cost_usd"])
         return total
 
     def budget(self, jid: str, episodes: int, mode: str) -> dict:
@@ -214,9 +212,14 @@ class AnalysisRunner:
             ok, why = self.available()
             if not ok:
                 raise DomainError(f"Argus 不可用：{why}", 503)
-            for row in self.store.all("analysis"):
-                if row["job_id"] == jid and row["state"] in {QUEUED, RUNNING}:
-                    return row
+            active = self.store.query_records(
+                "analysis",
+                equals={"job_id": jid},
+                states={QUEUED, RUNNING},
+                limit=1,
+            )
+            if active:
+                return active[0]
             info = json.loads((data / "meta/info.json").read_text())
             count = int(info.get("total_episodes") or 1)
             budget = self.budget(jid, count, mode)
@@ -256,10 +259,34 @@ class AnalysisRunner:
         row = self.store.get("analysis", aid)
         if row["state"] not in {QUEUED, RUNNING}:
             return row
+        if hasattr(self.store, "cancel_task"):
+            return self.store.cancel_task(
+                "analysis",
+                aid,
+                state=INTERRUPTED,
+                updates={
+                    "stage": "已取消",
+                    "finished_at": now(),
+                    "cancel_requested": True,
+                },
+            )
         return self.save(row, state=INTERRUPTED, stage="已取消", finished_at=now())
 
     def tick(self):
-        queued = [r for r in self.store.all("analysis") if r["state"] == QUEUED]
+        if hasattr(self.store, "claim_work"):
+            claimed = self.store.claim_work(
+                "analysis", running_updates={"started_at": now()}
+            )
+            if claimed is None:
+                return False
+            row, attempt_id = claimed
+            with self.store.bind_attempt(attempt_id):
+                try:
+                    self.run(row)
+                finally:
+                    self.store.finish_attempt(attempt_id)
+            return True
+        queued = self.store.query_records("analysis", states={QUEUED})
         if queued:
             self.run(queued[-1])
             return True
@@ -319,7 +346,9 @@ class AnalysisRunner:
                 work,
                 env,
                 "prepare",
+                row_id=row["id"],
             )
+            self._raise_if_cancelled(row["id"])
             if code:
                 raise DomainError(
                     "Argus 数据准备失败：" + err.read_text(errors="replace")[-1200:]
@@ -327,8 +356,13 @@ class AnalysisRunner:
 
             self.save(row, stage="确定性检查")
             code, _, err = self._call(
-                ["-m", "checks", str(work / "episodes")], work, env, "checks"
+                ["-m", "checks", str(work / "episodes")],
+                work,
+                env,
+                "checks",
+                row_id=row["id"],
             )
+            self._raise_if_cancelled(row["id"])
             # check modules exit 3 for partial per-episode failures; both are recorded.
             if code not in (0, 3):
                 raise DomainError(
@@ -426,7 +460,15 @@ class AnalysisRunner:
         except (DomainError, AttributeError, TypeError):
             return {}
 
-    def _call(self, args: list[str], work: Path, env: dict, name: str):
+    def _call(
+        self,
+        args: list[str],
+        work: Path,
+        env: dict,
+        name: str,
+        *,
+        row_id: str | None = None,
+    ):
         python = self._python()
         if python is None:
             raise DomainError("未找到 Argus Python 解释器", 503)
@@ -442,9 +484,14 @@ class AnalysisRunner:
             )
             try:
                 deadline = time.monotonic() + self.settings.command_timeout
+                next_cancel_check = 0.0
                 while process.poll() is None:
                     if self.shutdown_requested.wait(0.25):
                         raise InterruptedError("Worker 收到停止请求")
+                    if row_id is not None and time.monotonic() >= next_cancel_check:
+                        next_cancel_check = time.monotonic() + 2.0
+                        if self._cancelled(row_id):
+                            raise InterruptedError("用户取消分析任务")
                     if time.monotonic() >= deadline:
                         raise TimeoutError("Argus 命令执行超时")
                 code = process.returncode
@@ -453,6 +500,16 @@ class AnalysisRunner:
                 process.wait()
                 raise
         return code, stdout, stderr
+
+    def _cancelled(self, row_id: str) -> bool:
+        try:
+            return bool(self.store.get("analysis", row_id).get("cancel_requested"))
+        except DomainError:
+            return False
+
+    def _raise_if_cancelled(self, row_id: str) -> None:
+        if self._cancelled(row_id):
+            raise InterruptedError("用户取消分析任务")
 
     def _summarize(self, episodes: Path) -> dict:
         """Fold the per-episode sidecars into a verdict the UI can show."""
@@ -622,6 +679,7 @@ class AnalysisRunner:
             work,
             label_env,
             "label",
+            row_id=row["id"],
         )
         run_json = self._latest_run(work / "runs")
         cost = float((run_json or {}).get("cost_usd") or 0.0)

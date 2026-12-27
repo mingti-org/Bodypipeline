@@ -791,6 +791,46 @@ def test_export_revision_conflict_and_recycle_guard(review_app, monkeypatch, tmp
     assert not result.get("dataset_path")
 
 
+def test_recycled_episode_rejects_draft_and_workbench_writes(review_app):
+    client = client_for(review_app)
+    head = client.get(URL).json()
+    workbench_head = client.get(
+        "/api/annotation-workbench/source/episodes/0"
+    ).json()
+    review = SubtaskReview(
+        review_app.state.runner.settings, review_app.state.runner.store
+    )
+    key, _, _ = review.resolve("source")
+    review_app.state.runner.store.put(
+        "recycle",
+        key,
+        {
+            "id": key,
+            "dataset_path": head_dataset_path(review_app, "source"),
+            "entries": {"0": {"episode": 0}},
+            "revision": 1,
+        },
+    )
+    draft = client.post(URL, json=body(head, []))
+    assert draft.status_code == 409
+    assert "回收站" in draft.json()["detail"]
+    annotation = client.post(
+        "/api/annotation-workbench/source/episodes/0",
+        json={
+            "revision": workbench_head["revision"],
+            "source_signature": workbench_head["source_signature"],
+            "document": workbench_head["document"],
+        },
+    )
+    assert annotation.status_code == 409
+    assert "回收站" in annotation.json()["detail"]
+
+
+def head_dataset_path(app, dataset):
+    preview = app.state.viewer_transport.registry.lookup(f"bp/{dataset}")
+    return preview["dataset_path"]
+
+
 def test_review_export_dedup_uses_canonical_service_identity(
     review_app, monkeypatch, tmp_path
 ):

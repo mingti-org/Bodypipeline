@@ -978,6 +978,38 @@ def test_budget_is_shared_with_analyses(service):
         runner.enqueue("job-1")
 
 
+def test_daily_spend_ignores_records_finished_before_midnight(service):
+    runner, store, _src, _data = service
+    now = time.time()
+    store.put(
+        "analysis",
+        "old",
+        {
+            "id": "old",
+            "job_id": "other",
+            "state": "COMPLETED",
+            "cost_usd": 30.0,
+            "created_at": now - 2 * 86400,
+            "finished_at": now - 2 * 86400,
+        },
+    )
+    store.put(
+        "annotation",
+        "recent",
+        {
+            "id": "recent",
+            "job_id": "other",
+            "state": "COMPLETED",
+            "reserved_cost_usd": 4.0,
+            "created_at": now,
+            "finished_at": now,
+        },
+    )
+    budget = runner.budget("job-1", 2)
+    assert budget["daily_used_usd"] == 4.0
+    assert budget["available_usd"] == 2.0
+
+
 def test_cancel_queued_and_running(service):
     runner, store, _src, _data = service
     row = runner.enqueue("job-1")

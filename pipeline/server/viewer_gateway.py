@@ -5,8 +5,8 @@ import html
 import json
 import subprocess
 import threading
-from typing import Literal
 from pathlib import Path
+from typing import Literal
 
 import httpx
 from fastapi import FastAPI, Request
@@ -74,9 +74,23 @@ def embedded_enabled(settings) -> bool:
     return isinstance(config, dict) and config.get("embedded") is True
 
 
+def viewer_mode(settings) -> str:
+    return str(getattr(settings, "viewer_mode", "legacy") or "legacy")
+
+
+def builtin_enabled(settings) -> bool:
+    return viewer_mode(settings) == "builtin"
+
+
+def viewer_routes_enabled(settings) -> bool:
+    return embedded_enabled(settings) or builtin_enabled(settings)
+
+
 def public_viewer_origin(settings) -> str:
     """Embedded previews use the workbench's origin, including session cookies."""
-    return "" if embedded_enabled(settings) else settings.viewer_origin.rstrip("/")
+    if embedded_enabled(settings) or builtin_enabled(settings):
+        return ""
+    return settings.viewer_origin.rstrip("/")
 
 
 def _gateway_state(store):
@@ -236,6 +250,9 @@ class ViewerTransport:
         self.settings = settings
         self.store = store
         self.registry = registry
+        self.runner = runner
+        self.qc_export = None
+        self.ai_review = None
         self.doctor = DoctorCache(settings)
         self.scores = EpisodeScoreCache(settings, store, runner=runner)
         self.recycle = RecycleBin(settings, store, registry)
@@ -247,10 +264,15 @@ class ViewerTransport:
         register_transport_routes(app, self, embedded=embedded)
 
     def service_ready(self):
+        if builtin_enabled(self.settings):
+            return True
+        if viewer_mode(self.settings) == "disabled":
+            return False
         state = _gateway_state(self.store)
         return state is not None and state.get("state") == "READY"
 
     async def recycle_page(self, dataset_id):
+        self.require_preview_asset(f"bp/{dataset_id}")
         await asyncio.to_thread(self.recycle.resolve, f"bp/{dataset_id}")
         page = Path(__file__).with_name("viewer_ui") / "recycle.html"
         return HTMLResponse(
@@ -258,9 +280,25 @@ class ViewerTransport:
             headers={"Cache-Control": "no-store"},
         )
 
+    def require_preview_asset(self, repo_id: str) -> dict:
+        row, state = self.registry.check(repo_id, verify_asset=True)
+        if row is not None:
+            return row
+        if state == "stale":
+            raise DomainError("数据集资产已更新，请在管理台重新打开预览", 409)
+        raise DomainError("预览已过期或不存在，请在管理台重新打开", 404)
+
     async def bp_transport(self, request, dataset_id, path):
-        preview = self.registry.lookup(f"bp/{dataset_id}")
+        preview, state = self.registry.check(
+            f"bp/{dataset_id}", verify_asset=True
+        )
         if preview is None:
+            if state == "stale":
+                return JSONResponse(
+                    {"detail": "数据集资产已更新，请在管理台重新打开预览"},
+                    status_code=409,
+                    headers={"Cache-Control": "no-store"},
+                )
             return JSONResponse(
                 {"detail": "预览已过期或不存在，请在管理台重新打开"},
                 status_code=404,
@@ -285,7 +323,7 @@ class ViewerTransport:
                     headers={"Cache-Control": "no-store"},
                 )
         if path.startswith("resolve/main/"):
-            return serve_dataset_file(
+            return await serve_dataset_file(
                 request,
                 self.registry,
                 f"bp/{dataset_id}/{path}",
@@ -301,11 +339,18 @@ class ViewerTransport:
         route = rest.strip("/")
         if route in {"doctor", "doctor/report.json"}:
             repo_id = request.query_params.get("dataset", "")
-            row = self.registry.lookup(repo_id)
+            row, state = self.registry.check(repo_id, verify_asset=True)
             if row is None:
                 return JSONResponse(
-                    {"detail": "预览已过期或不存在，请在管理台重新打开"},
-                    status_code=404,
+                    {
+                        "detail": (
+                            "数据集资产已更新，请在管理台重新打开预览"
+                            if state == "stale"
+                            else "预览已过期或不存在，请在管理台重新打开"
+                        )
+                    },
+                    status_code=409 if state == "stale" else 404,
+                    headers={"Cache-Control": "no-store"},
                 )
             payload = await asyncio.to_thread(self.doctor.payload, row)
             if route.endswith("report.json"):
@@ -316,7 +361,7 @@ class ViewerTransport:
                 _doctor_html(payload, row["dataset_path"], "up to 20 episodes"),
                 headers={"Cache-Control": "no-store"},
             )
-        return serve_dataset_file(request, self.registry, rest)
+        return await serve_dataset_file(request, self.registry, rest)
 
     async def proxy_ui(self, request, path):
         if not self.service_ready():
@@ -333,6 +378,10 @@ class ViewerTransport:
         return await proxy_next_response(request, url)
 
     def close(self):
+        if self.ai_review is not None:
+            self.ai_review.close()
+        if self.qc_export is not None:
+            self.qc_export.close()
         self.scores.close()
 
 
@@ -390,7 +439,10 @@ __all__ = [
     "SERVICE_KIND",
     "STARTING_PAGE",
     "ViewerTransport",
+    "builtin_enabled",
     "embedded_enabled",
     "public_viewer_origin",
     "register_transport_routes",
+    "viewer_mode",
+    "viewer_routes_enabled",
 ]

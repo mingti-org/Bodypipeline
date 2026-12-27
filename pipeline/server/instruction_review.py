@@ -41,6 +41,19 @@ class ApplyInstructionsRequest(InstructionVersion):
     pass
 
 
+def instruction_source_key(path, signature):
+    return digest({"path": str(path), "snapshot": signature, "reader": 1})
+
+
+def publish_instruction_draft(store, row):
+    history_id = digest(
+        {"draft": row["id"], "revision": row["revision"], "signature": row["source_signature"]}
+    )
+    history = {**row, "id": history_id, "draft_id": row["id"]}
+    store.put("instruction_revision", history_id, history)
+    store.put("instruction_draft", row["id"], row)
+
+
 class InstructionReview:
     def __init__(self, settings, store):
         self.settings, self.store = settings, store
@@ -60,9 +73,7 @@ class InstructionReview:
         return self._source(path, source_snapshot(path))
 
     def _source(self, path: Path, snapshot: dict[str, Any]):
-        key = digest(
-            {"path": str(path), "snapshot": snapshot["signature"], "reader": 1}
-        )
+        key = instruction_source_key(path, snapshot["signature"])
         try:
             return self.store.get("instruction_source", key)["data"]
         except DomainError as exc:
@@ -416,6 +427,7 @@ class InstructionReview:
         key, path, job = self.resolve(dataset_id)
         with dataset_lock(self.store, key):
             key, path, job = self.resolve(dataset_id)
+            self.resolver.assert_episode_writable(key, episode)
             snapshot = source_snapshot(path)
             data = self._source(path, snapshot)
             self._episode(data, episode)
@@ -438,20 +450,7 @@ class InstructionReview:
             }
 
     def _publish(self, row):
-        history_id = digest(
-            {
-                "draft": row["id"],
-                "revision": row["revision"],
-                "signature": row["source_signature"],
-            }
-        )
-        history = {
-            **row,
-            "id": history_id,
-            "draft_id": row["id"],
-        }
-        self.store.put("instruction_revision", history_id, history)
-        self.store.put("instruction_draft", row["id"], row)
+        publish_instruction_draft(self.store, row)
 
     def apply_plan(
         self,
@@ -484,6 +483,7 @@ class InstructionReview:
             episode = int(raw_episode)
             if episode not in selected:
                 continue
+            self.resolver.assert_episode_writable(key, episode)
             self._episode(data, episode)
             try:
                 assignments[episode] = {

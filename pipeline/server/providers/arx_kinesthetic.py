@@ -536,6 +536,11 @@ class ARXKinestheticProvider(AlohaHDF5Provider):
         info["action_semantics"] = dict(profile["action_semantics"])
         atomic_json(info_path, info)
 
+    def patched_dataset_paths(
+        self, profile: dict, *, synthetic: bool = False
+    ) -> list[str]:
+        return [] if synthetic else ["meta/info.json"]
+
     def lineage_metadata(self, profile: dict) -> dict:
         return {
             **super().lineage_metadata(profile),

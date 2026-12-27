@@ -16,6 +16,9 @@ dependencies = [
     "numpy>=1.26,<3",
     "msgpack>=1.1,<2",
     "pyarrow>=17,<22",
+    "sqlalchemy>=2.0,<3",
+    "psycopg[binary]>=3.2,<4",
+    "alembic>=1.14,<2",
     "tomli>=2; python_version < '3.11'",
 ]
 
@@ -32,7 +35,15 @@ embodied-pipeline = "pipeline.cli:main"
 include = ["pipeline*"]
 
 [tool.setuptools.package-data]
-pipeline = ["web/*", "web/client-pages/*", "client/replay_providers/*.sh", "server/*.patch", "server/viewer_ui/*"]
+pipeline = [
+    "web/*",
+    "web/client-pages/*",
+    "client/replay_providers/*.sh",
+    "server/*.patch",
+    "server/viewer_ui/*",
+    "server/viewer_static/*",
+    "server/viewer_static/assets/*",
+]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

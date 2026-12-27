@@ -70,21 +70,31 @@ def patch_channel_charts(cache: Path):
 
     source = cache / "source"
     patch = CHANNEL_PATCH.read_text()
-    chart = (source / "src/components/data-recharts.tsx").read_text()
-    if "// bodypipeline: signal explorer v1" in chart:
-        # The presentation replaces the stock chart after this base patch.
-        # Still check/apply channel grouping on every startup.
-        patch = (
-            "diff --git a/src/utils/dataProcessing.ts"
-            + patch.split("diff --git a/src/utils/dataProcessing.ts", 1)[1]
+    chart_path = source / "src/components/data-recharts.tsx"
+    chart = chart_path.read_text()
+    channel_marker = "// bodypipeline: always split channels"
+    # LeTools' windowed-series patch adds an optional combined view. BodyPipeline
+    # always splits channels so mixed-rate series are never merged by index.
+    if "const canCombine = groupsShareTimeAxis(data);" in chart:
+        chart = chart.replace(
+            "const canCombine = groupsShareTimeAxis(data);",
+            "const canCombine = false; " + channel_marker,
         )
+        chart_path.write_text(chart)
     # The optional Chinese theme translates the button this patch removes.
     if '{expanded ? "分图显示" : "合并显示"}' in chart:
         patch = patch.replace(
             '{expanded ? "Split charts" : "Combine all"}',
             '{expanded ? "分图显示" : "合并显示"}',
         )
-    command = ["git", "apply", "--unsafe-paths", "--directory", str(source)]
+    command = ["git", "-C", str(source), "apply", "--unsafe-paths"]
+    if channel_marker in chart or "// bodypipeline: signal explorer v1" in chart:
+        # The chart component no longer matches the stock patch; keep the
+        # channel grouping rule in the shared data-processing pipeline.
+        patch = (
+            "diff --git a/src/utils/dataProcessing.ts"
+            + patch.split("diff --git a/src/utils/dataProcessing.ts", 1)[1]
+        )
     for flags in (["--check"], ["--reverse", "--check"]):
         result = subprocess.run(
             command + flags,
@@ -96,6 +106,10 @@ def patch_channel_charts(cache: Path):
             if "--reverse" not in flags:
                 subprocess.run(command, input=patch, text=True, check=True)
             return
+    if channel_marker in chart:
+        raise RuntimeError(
+            "Unexpected Visualizer source; cannot apply the channel grouping rule"
+        )
     raise RuntimeError(
         "Unexpected Visualizer source; cannot apply the single-channel chart layout"
     )
@@ -104,8 +118,10 @@ def patch_channel_charts(cache: Path):
 def patch_presentation(cache: Path):
     """Install the signal explorer, camera layout and shared theme assets."""
 
+    from .viewer_overview import patch_overview
+
     source = cache / "source"
-    command = ["git", "apply", "--unsafe-paths", "--directory", str(source)]
+    command = ["git", "-C", str(source), "apply", "--unsafe-paths"]
     episode_viewer = (
         source / "src/app/[org]/[dataset]/[episode]/episode-viewer.tsx"
     ).read_text()
@@ -153,8 +169,8 @@ def patch_presentation(cache: Path):
     patch_score_filter(cache)
     patch_subtask_review(cache)
     patch_instruction_editor(cache)
-    from .viewer_ratings import patch_ratings
     from .viewer_manual_trim import patch_manual_trim
+    from .viewer_ratings import patch_ratings
 
     patch_ratings(cache)
     patch_manual_trim(cache)
@@ -162,7 +178,18 @@ def patch_presentation(cache: Path):
         "manual-trim.tsx": "src/components/manual-trim.tsx",
         "data-recharts.tsx": "src/components/data-recharts.tsx",
         "theme-toggle.tsx": "src/components/theme-toggle.tsx",
+        "time-context.tsx": "src/context/time-context.tsx",
+        "playback-bar.tsx": "src/components/playback-bar.tsx",
+        "simple-videos-player.tsx": "src/components/simple-videos-player.tsx",
         "chart-model.ts": "src/utils/chart-model.ts",
+        "episode-data-model.ts": "src/utils/episode-data-model.ts",
+        "episode-navigation-guard.ts": "src/utils/episode-navigation-guard.ts",
+        "preview-session-model.ts": "src/utils/preview-session-model.ts",
+        "preview-session.ts": "src/utils/preview-session.ts",
+        "parquet-data-model.ts": "src/utils/parquet-data-model.ts",
+        "parquetUtils.ts": "src/utils/parquetUtils.ts",
+        "fzstd.mjs": "src/utils/fzstd.mjs",
+        "fzstd.d.mts": "src/utils/fzstd.d.mts",
         "viewer-ui.css": "src/app/viewer-ui.css",
         "side-nav.tsx": "src/components/side-nav.tsx",
         "episode-scores.tsx": "src/components/episode-scores.tsx",
@@ -225,11 +252,17 @@ def patch_presentation(cache: Path):
             "    payloadRevisions.set(repoId, revision);\n" + anchor,
         )
         versions.write_text(text)
+    from .viewer_data_loading import patch_data_loading
+    from .viewer_episode_shell import patch_episode_shell
+
+    patch_data_loading(cache)
+    patch_episode_shell(cache)
+    patch_overview(cache)
 
 
 def patch_score_filter(cache: Path):
     """Extend the existing filtering tab without replacing upstream filters."""
-    command = ["git", "apply", "--unsafe-paths", "--directory", str(cache / "source")]
+    command = ["git", "-C", str(cache / "source"), "apply", "--unsafe-paths"]
     patch = SCORE_FILTER_PATCH.read_text()
     for flags in (["--check"], ["--reverse", "--check"]):
         result = subprocess.run(
@@ -281,6 +314,9 @@ def _fingerprint(cache: Path, data_origin: str) -> str:
                     .read_bytes()
                     + Path(__file__).with_name("viewer_instructions.py").read_bytes()
                     + Path(__file__).with_name("viewer_ratings.py").read_bytes()
+                    + Path(__file__).with_name("viewer_data_loading.py").read_bytes()
+                    + Path(__file__).with_name("viewer_episode_shell.py").read_bytes()
+                    + Path(__file__).with_name("viewer_overview.py").read_bytes()
                     + b"".join(
                         path.name.encode() + path.read_bytes()
                         for path in sorted(UI_ASSETS.iterdir())

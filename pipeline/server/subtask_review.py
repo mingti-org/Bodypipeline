@@ -14,7 +14,7 @@ from pipeline.shared.core import DomainError, digest, executable_path, now
 
 from .datasets import dataset_for_job
 from .merges import source_snapshot
-from .recycle import RecycleBin, dataset_lock
+from .recycle import RecycleBin, dataset_lock, dataset_read_lock
 from .subtask_export import UNANNOTATED_INDEX, UNANNOTATED_TEXT
 from .task_annotations import (
     TaskDocument,
@@ -77,6 +77,15 @@ def validate_segments(segments: list[dict], frames: int) -> list[dict]:
             )
         end = stop
     return [{**item, "text": item["text"].strip()} for item in ordered]
+
+
+def publish_subtask_draft(store, row):
+    key = row["id"]
+    history_id = f"{key}-{row['revision']}"
+    store.put(
+        "subtask_draft_history", history_id, {**row, "id": history_id, "draft_id": key}
+    )
+    store.put("subtask_draft", key, row)
 
 
 class SubtaskReview:
@@ -204,7 +213,7 @@ class SubtaskReview:
 
     def episode(self, dataset_id, episode):
         key, path, job = self.resolve(dataset_id)
-        with dataset_lock(self.store, key):
+        with dataset_read_lock(self.store, key):
             self.resolve(dataset_id)
             snapshot = source_snapshot(path)
             data = self._source(path, snapshot)
@@ -226,6 +235,7 @@ class SubtaskReview:
         key, path, job = self.resolve(dataset_id)
         with dataset_lock(self.store, key):
             self.resolve(dataset_id)
+            self.resolver.assert_episode_writable(key, episode)
             snapshot = source_snapshot(path)
             data = self._source(path, snapshot)
             item = self._episode(data, episode)
@@ -291,13 +301,7 @@ class SubtaskReview:
             row.update(revision=row["revision"] + 1, updated_at=now())
             # Keep immutable audit snapshots outside the dataset, before publishing
             # the head. A crash cannot publish a head without its history.
-            history_id = f"{key}-{row['revision']}"
-            self.store.put(
-                "subtask_draft_history",
-                history_id,
-                {**row, "id": history_id, "draft_id": key},
-            )
-            self.store.put("subtask_draft", key, row)
+            publish_subtask_draft(self.store, row)
             return {"revision": row["revision"], "segments": segments, "saved": True}
 
     def export_plan(self, dataset_id, body):

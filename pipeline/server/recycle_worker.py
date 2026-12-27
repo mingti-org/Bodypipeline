@@ -24,6 +24,38 @@ from pipeline.shared.core import Store, atomic_json, fsync_dir
 MARKER = ".bodypipeline-recycle.json"
 
 
+class ReceiptStore:
+    """Worker-side receipt writer; the Server alone commits PostgreSQL state."""
+
+    backend = "receipt"
+
+    def __init__(self, lock_root: Path, receipt_path: Path):
+        self.path = Path(lock_root)
+        self.receipt_path = Path(receipt_path)
+        envelope = json.loads(self.receipt_path.read_text(encoding="utf-8"))
+        if not isinstance(envelope, dict) or not isinstance(
+            envelope.get("record"), dict
+        ):
+            raise ValueError("无效的回收站回执")
+        self._record = envelope["record"]
+        self._kind = envelope.get("kind", "recycle")
+        self._key = envelope.get("key", self._record.get("id"))
+
+    def get(self, kind, key):
+        if kind != self._kind or key != self._key:
+            raise KeyError(key)
+        return copy.deepcopy(self._record)
+
+    def put(self, kind, key, row):
+        if kind != self._kind or key != self._key:
+            raise ValueError("回执只能更新登记的回收站记录")
+        self._record = copy.deepcopy(row)
+        atomic_json(
+            self.receipt_path,
+            {"kind": kind, "key": key, "record": row},
+        )
+
+
 def _stage(row):
     path = Path(row["dataset_path"])
     return path.with_name(f".{path.name}.recycle-{row['operation']['id']}")
@@ -175,7 +207,7 @@ def _trim_video(source, output, segments, fps, threads=None):
             and abs(ranges[0][1] - duration) < 1 / fps / 2
         ):
             os.link(source, output)
-            return
+            return {"mode": "link", "encoded_frames": 0}
         safe = not stream.codec_context.has_b_frames
         found = set()
         if safe:
@@ -250,6 +282,10 @@ def _trim_video(source, output, segments, fps, threads=None):
         actual = sum(1 for _ in check.decode(video=0))
     if actual != expected:
         raise ValueError(f"视频解码帧数不符：{actual} / {expected}")
+    return {
+        "mode": "remux" if safe else "reencode",
+        "encoded_frames": 0 if safe else written,
+    }
 
 
 def rebuild(root, stage, deleted, progress):
@@ -546,10 +582,18 @@ def run(store, key, operation):
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--store", required=True)
+    parser.add_argument(
+        "--receipt",
+        help="Receipt file used when the Server owns the authoritative database",
+    )
     parser.add_argument("--key", required=True)
     parser.add_argument("--operation", required=True)
     args = parser.parse_args()
-    run(Store(Path(args.store)), args.key, args.operation)
+    if args.receipt:
+        store = ReceiptStore(Path(args.store), Path(args.receipt))
+    else:
+        store = Store(Path(args.store))
+    run(store, args.key, args.operation)
 
 
 if __name__ == "__main__":

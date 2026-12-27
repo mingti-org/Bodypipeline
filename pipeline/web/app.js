@@ -443,6 +443,11 @@ async function boot() {
     : config.processing_mode === "demo"
       ? "DEMO · 演示处理"
       : "SERVER · 中心服务";
+  if (config.read_only) {
+    $("mode-badge").textContent = "只读测试 · 生产数据";
+    $("workspace-label").textContent = "只读测试服务";
+    document.title = `只读测试 · ${document.title.replace(/^只读测试 · /, "")}`;
+  }
   const user = config.current_user;
   $("account-badge").hidden = !user;
   $("account-badge").textContent = user

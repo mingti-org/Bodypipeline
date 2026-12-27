@@ -9,6 +9,7 @@ import uuid
 from pipeline.shared.core import DomainError, executable_path, now
 from pipeline.shared.identity import Principal, public_execution_record
 
+from .conversion_options import provider_service_capabilities
 from .datasets import dataset_for_job
 from .quality import DOCTOR_CHECK_IDS, doctor_gate
 from .storage import data_directory
@@ -16,9 +17,17 @@ from .storage import data_directory
 
 class QualityRunner:
     def __init__(
-        self, settings, store, command, *, open_allocation=None, close_allocation=None
+        self,
+        settings,
+        store,
+        command,
+        *,
+        open_allocation=None,
+        close_allocation=None,
+        catalog=None,
     ):
         self.settings, self.store, self.command = settings, store, command
+        self.catalog = catalog
         self.lock = threading.RLock()
         # Supplied by the JobRunner: a check reuses one Slurm allocation for
         # validate and doctor, and releases it when the report is stored.
@@ -38,8 +47,8 @@ class QualityRunner:
         return row
 
     def recover(self):
-        for row in self.store.all("check"):
-            if row["state"] == "RUNNING":
+        for row in self.store.query_records("check", states={"RUNNING"}):
+            if not hasattr(self.store, "claim_work"):
                 self.save(
                     row,
                     state="INTERRUPTED",
@@ -52,11 +61,28 @@ class QualityRunner:
         with self.lock:
             job = self.store.get("job", jid)
             dataset_for_job(self.settings, job)
+            runtime_id = job.get("runtime_id")
+            if runtime_id and self.catalog is not None:
+                runtime = self.catalog.get(runtime_id)
+                provider = self.catalog.provider(runtime)
+                quality = provider_service_capabilities(
+                    provider, runtime.profile
+                ).get("quality") or {}
+                if not quality.get("available", True):
+                    raise DomainError(
+                        quality.get("reason") or "所选 Runtime 不支持质量检查",
+                        503,
+                    )
             if not executable_path(self.settings.letools_bin):
                 raise DomainError("未安装 letools / Doctor 依赖", 503)
-            for row in self.store.all("check"):
-                if row["job_id"] == jid and row["state"] in {"QUEUED", "RUNNING"}:
-                    return row
+            active = self.store.query_records(
+                "check",
+                equals={"job_id": jid},
+                states={"QUEUED", "RUNNING"},
+                limit=1,
+            )
+            if active:
+                return active[0]
             row = {
                 "id": str(uuid.uuid4()),
                 "job_id": jid,
@@ -80,7 +106,20 @@ class QualityRunner:
             return self.save(row)
 
     def tick(self):
-        queued = [r for r in self.store.all("check") if r["state"] == "QUEUED"]
+        if hasattr(self.store, "claim_work"):
+            claimed = self.store.claim_work(
+                "check", running_updates={"started_at": now()}
+            )
+            if claimed is None:
+                return False
+            row, attempt_id = claimed
+            with self.store.bind_attempt(attempt_id):
+                try:
+                    self.run(row)
+                finally:
+                    self.store.finish_attempt(attempt_id)
+            return True
+        queued = self.store.query_records("check", states={"QUEUED"})
         if queued:
             self.run(queued[-1])
             return True

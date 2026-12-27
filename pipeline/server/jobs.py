@@ -1,7 +1,9 @@
 from __future__ import annotations
 
 import json
+import logging
 import os
+import resource
 import shutil
 import signal
 import subprocess
@@ -11,7 +13,7 @@ import threading
 import time
 import uuid
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from pathlib import Path
 
 from pipeline.shared.collections import stored_collection_metadata
@@ -27,10 +29,24 @@ from pipeline.shared.core import (
 from pipeline.shared.execution_budget import episode_worker_limit
 from pipeline.shared.identity import Principal
 
-from .conversion_options import normalize_options, provider_capabilities
+from .conversion_options import (
+    normalize_options,
+    provider_capabilities,
+    provider_service_capabilities,
+)
+from .conversion_trim import (
+    MODE_STATIONARY,
+    PLAN_VERSION,
+    conversion_error,
+    normalize_ranges,
+)
 from .datasets import TARGET_FORMATS
 from .episode_prepare import PROGRESS_PREFIX, episode_failure, prepare_episode
-from .episode_validation import EpisodeValidationError, rollout_result, validate_episode_policy
+from .episode_validation import (
+    EpisodeValidationError,
+    rollout_result,
+    validate_episode_policy,
+)
 from .letools_progress import PREFIX as CONVERT_PROGRESS_PREFIX
 from .letools_progress import progress_command, progress_stage
 from .merges import MergeRunner
@@ -48,6 +64,46 @@ from .subtask_export import SubtaskExportRunner
 from .trims import TrimRunner
 from .version_conversions import VersionConversionRunner
 
+log = logging.getLogger(__name__)
+
+
+def _resource_snapshot() -> dict:
+    usage = resource.getrusage(resource.RUSAGE_SELF)
+    children = resource.getrusage(resource.RUSAGE_CHILDREN)
+    rss = None
+    try:
+        for line in Path("/proc/self/status").read_text(encoding="ascii").splitlines():
+            if line.startswith("VmRSS:"):
+                values = line.split()
+                if len(values) >= 2 and values[1].isdecimal():
+                    rss = int(values[1]) * 1024
+                    break
+    except OSError:
+        rss = int(usage.ru_maxrss) * (1 if sys.platform == "darwin" else 1024)
+    logical = {}
+    try:
+        for line in Path("/proc/self/io").read_text(encoding="ascii").splitlines():
+            key, _, value = line.partition(":")
+            if value.strip().isdecimal():
+                logical[key.strip()] = int(value.strip())
+    except OSError:
+        pass
+    return {
+        "cpu_seconds": (
+            float(usage.ru_utime)
+            + float(usage.ru_stime)
+            + float(children.ru_utime)
+            + float(children.ru_stime)
+        ),
+        "rss_bytes": rss,
+        "max_rss_bytes": int(usage.ru_maxrss)
+        * (1 if sys.platform == "darwin" else 1024),
+        "logical_io": {
+            key: logical.get(key)
+            for key in ("rchar", "wchar", "read_bytes", "write_bytes")
+        },
+    }
+
 
 class JobRunner:
     def __init__(self, settings, ingest, user_sessions=None):
@@ -58,9 +114,11 @@ class JobRunner:
         self.shutdown_requested = threading.Event()
         self._allocation_context = threading.local()
         self._execution_context = threading.local()
+        self._performance_context = threading.local()
         self._executor = None
         self._active = {}
         self._source_reservations = {}
+        self._active_attempts = {}
         self.merges = MergeRunner(settings, self)
         self.version_conversions = VersionConversionRunner(settings, self)
         self.subtask_exports = SubtaskExportRunner(settings, self)
@@ -78,6 +136,10 @@ class JobRunner:
     @property
     def execution_session(self):
         return getattr(self._execution_context, "session", None)
+
+    def _current_attempt_id(self):
+        lookup = getattr(self.store, "current_attempt", None)
+        return lookup() if callable(lookup) else None
 
     @contextmanager
     def bind_record_session(self, row):
@@ -321,7 +383,7 @@ class JobRunner:
                     )
 
     def recover(self):
-        for job in self.store.all("job"):
+        for job in self.store.query_records("job", states={"QUEUED", "RUNNING"}):
             if job["state"] == "QUEUED" and job.get("slurm_execution_id"):
                 job.update(
                     state="INTERRUPTED",
@@ -329,7 +391,7 @@ class JobRunner:
                     finished_at=now(),
                 )
                 self.store.put("job", job["id"], job)
-            if job["state"] == "RUNNING":
+            if job["state"] == "RUNNING" and not hasattr(self.store, "claim_work"):
                 job.update(
                     state="INTERRUPTED",
                     error="Worker 重启；可显式重试，既有工作目录作为诊断数据保留",
@@ -377,9 +439,14 @@ class JobRunner:
     ):
         if upload_ids is None:
             upload_ids = []
-            for row in self.store.all("upload"):
-                if row["state"] != "COMMITTED":
-                    continue
+            candidates = self.store.query_records(
+                "upload", equals={"collection_id": collection_id}, states={"COMMITTED"}
+            )
+            if not candidates:
+                candidates = self.store.query_records(
+                    "upload", states={"COMMITTED"}
+                )
+            for row in candidates:
                 try:
                     manifest = self.ingest.manifest(row)
                     metadata = stored_collection_metadata(manifest, row)
@@ -448,7 +515,7 @@ class JobRunner:
         ):
             raise DomainError("请选择 1–1000 段不重复的已完成采集", 400)
         with self.lock:
-            uploads = [self.store.get("upload", uid) for uid in upload_ids]
+            uploads = self._load_uploads(upload_ids)
             uploads.sort(key=lambda row: (row["created_at"], row["id"]))
             manifests, metadata, runtime_ids = [], [], []
             for upload in uploads:
@@ -467,10 +534,25 @@ class JobRunner:
                 )
             runtime = self.catalog.get(runtime_ids[0])
             provider = self.catalog.provider(runtime)
+            service = provider_service_capabilities(provider, runtime.profile)
+            conversion = service.get("conversion") or {}
+            if not conversion.get("available", True):
+                raise DomainError(
+                    conversion.get("reason") or "所选 Runtime 不支持原始数据转换",
+                    409,
+                )
             capabilities = provider_capabilities(provider, runtime.profile)
             if rollout_results is not None and not capabilities.get("rollout_result_filter"):
                 raise DomainError("所选机器人 Runtime 不支持结果标签筛选", 400)
             options = normalize_options(conversion_options, capabilities)
+            trim_execution = self._pretrim_execution(
+                provider,
+                runtime.profile,
+                options,
+                target_format,
+                trim_idle_frames=trim_idle_frames,
+                trim_static_intervals=trim_static_intervals,
+            )
             cid = collection_id or metadata[0]["collection_id"]
             if any(m["collection_id"] != cid for m in metadata):
                 raise DomainError(
@@ -507,6 +589,11 @@ class JobRunner:
                         if trim_static_intervals
                         else {}
                     ),
+                    **(
+                        {"trim_execution": trim_execution}
+                        if trim_execution is not None
+                        else {}
+                    ),
                     "pipeline": "runtime-provider-v2",
                     "submitted_by": (
                         "service-account"
@@ -517,7 +604,7 @@ class JobRunner:
                     "letools": "1c417cc9c205f85cd01a5e5860646f1594738354",
                 }
             )
-            for row in self.store.all("job"):
+            for row in self.store.query_records("job", equals={"key": key}):
                 if row["key"] == key and row["state"] not in {
                     "FAILED",
                     "INTERRUPTED",
@@ -568,6 +655,11 @@ class JobRunner:
                 "conversion_options": options,
                 "trim_idle_frames": trim_idle_frames,
                 "trim_static_intervals": trim_static_intervals,
+                **(
+                    {"trim_execution": trim_execution}
+                    if trim_execution is not None
+                    else {}
+                ),
                 "interval_algorithm": (
                     STATIC_INTERVAL_ALGORITHM if trim_static_intervals else None
                 ),
@@ -606,9 +698,275 @@ class JobRunner:
         )
         return runtime
 
+    def _load_uploads(self, upload_ids):
+        """Read an ordered upload batch with one PostgreSQL query when available."""
+
+        bulk = getattr(self.store, "get_many", None)
+        if callable(bulk):
+            rows = bulk("upload", list(upload_ids))
+        else:
+            rows = [self.store.get("upload", uid) for uid in upload_ids]
+        by_id = {row.get("id"): row for row in rows}
+        if len(by_id) != len(upload_ids) or any(
+            uid not in by_id for uid in upload_ids
+        ):
+            raise DomainError("记录不存在", 404)
+        return [by_id[uid] for uid in upload_ids]
+
+    def _pretrim_execution(
+        self,
+        provider,
+        profile: dict,
+        options: dict,
+        target_format: str,
+        *,
+        trim_idle_frames: bool,
+        trim_static_intervals: bool,
+    ):
+        if trim_idle_frames == trim_static_intervals:
+            return None
+        signal = getattr(provider, "conversion_signal_spec", None)
+        prepare = getattr(provider, "prepare_for_conversion", None)
+        if not callable(signal) or not callable(prepare):
+            log.info(
+                "conversion pretrim unavailable provider=%s; using legacy path",
+                getattr(provider, "id", None),
+            )
+            return None
+        spec = signal(profile, target_format, options)
+        if not isinstance(spec, dict):
+            return None
+        resolved = self.trims.conversion_policy_for(
+            provider,
+            profile,
+            {"features": spec.get("features") or {}, "fps": spec.get("fps")},
+            trim_idle_frames=trim_idle_frames,
+            trim_static_intervals=trim_static_intervals,
+        )
+        if resolved is None:
+            return None
+        mode, policy = resolved
+        if mode not in (spec.get("modes") or []):
+            return None
+        execution = {
+            "version": PLAN_VERSION,
+            "mode": mode,
+            "policy": policy,
+            "target_format": target_format,
+            "provider": provider.id,
+            "provider_version": spec.get("provider_version"),
+            "signal_version": spec.get("version"),
+            "tool": {
+                "letools": "1c417cc9c205f85cd01a5e5860646f1594738354",
+                "encoding": "libx264-yuv420p",
+            },
+        }
+        return json.loads(canonical(execution).decode("utf-8"))
+
+    def _prepare_context(self, job: dict) -> dict:
+        context = {"target_format": job.get("target_format", "v3.0")}
+        if isinstance(job.get("trim_execution"), dict):
+            context["trim_execution"] = job["trim_execution"]
+        storage = job.get("prepared_image_storage")
+        if storage is not None:
+            context["image_storage"] = storage
+        return context
+
+    def _validate_frame_plan(
+        self,
+        plan,
+        execution: dict,
+        source: dict,
+        *,
+        provider_id: str,
+        report_frames: int,
+    ) -> int:
+        from pipeline.shared.core import digest
+
+        if not isinstance(plan, dict) or plan.get("version") != PLAN_VERSION:
+            raise DomainError("转换裁剪计划版本不受支持")
+        if (
+            plan.get("mode") != execution.get("mode")
+            or plan.get("provider") != execution.get("provider")
+            or plan.get("provider") != provider_id
+            or plan.get("provider_version") != execution.get("provider_version")
+            or plan.get("target_format") != execution.get("target_format")
+            or plan.get("policy_digest") != digest(execution.get("policy"))
+            or plan.get("source_episode_index") != source.get("index")
+            or plan.get("source_digest") != source.get("digest")
+        ):
+            raise DomainError("转换裁剪计划与任务快照不一致")
+        frames = plan.get("frames")
+        output_frames = plan.get("output_frames")
+        if (
+            type(frames) is not int
+            or frames <= 0
+            or frames != report_frames
+            or type(output_frames) is not int
+            or output_frames <= 0
+        ):
+            raise DomainError("转换裁剪计划的帧数与对齐产物不一致")
+        ranges = normalize_ranges({"keep_ranges": plan.get("ranges")}, frames)
+        normalized = [[start, stop] for start, stop in ranges]
+        if normalized != plan.get("ranges") or sum(
+            stop - start for start, stop in ranges
+        ) != output_frames:
+            raise DomainError("转换裁剪计划的保留区间无效")
+        error = conversion_error(execution.get("mode"), plan)
+        if error:
+            raise DomainError(error)
+        return output_frames
+
+    def _share_work_inputs(self, work: Path) -> None:
+        share_data_path(work)
+        for name in ("aligned", "sources"):
+            path = work / name
+            if path.exists():
+                share_data_tree(path)
+        for child in work.iterdir():
+            if child.name in {"aligned", "sources", "dataset"}:
+                continue
+            if child.is_file() or child.is_symlink():
+                share_data_path(child)
+            else:
+                share_data_tree(child)
+
+    def _share_patched_metadata(
+        self, provider, dataset: Path, profile: dict, *, synthetic: bool
+    ) -> None:
+        declared = getattr(provider, "patched_dataset_paths", None)
+        if callable(declared):
+            relatives = declared(profile, synthetic=synthetic)
+            if relatives is not None:
+                for relative in relatives:
+                    path = confined(dataset, relative)
+                    if path.exists():
+                        share_data_path(path)
+                return
+        share_data_tree(dataset)
+
+    @staticmethod
+    def _share_work_root(work: Path) -> None:
+        share_data_path(work)
+        for child in work.iterdir():
+            if child.is_file():
+                share_data_path(child)
+
     def save(self, job, **updates):
         job.update(**updates, updated_at=now())
         self.store.put("job", job["id"], job)
+
+    @property
+    def _performance_report(self):
+        return getattr(self._performance_context, "report", None)
+
+    @contextmanager
+    def _measure_stage(self, name):
+        report = self._performance_report
+        if report is None:
+            yield
+            return
+        started = time.perf_counter_ns()
+        try:
+            yield
+        finally:
+            elapsed = (time.perf_counter_ns() - started) / 1e9
+            report["stages"][name] = round(
+                float(report["stages"].get(name) or 0.0) + elapsed, 6
+            )
+
+    def _start_performance(self, job):
+        trim_execution = job.get("trim_execution") or {}
+        report = {
+            "version": 1,
+            "job_id": job["id"],
+            "attempt_id": self._current_attempt_id(),
+            "created_at": job.get("created_at"),
+            "started_at": now(),
+            "pipeline": "runtime-provider-v2",
+            "provider": job.get("provider"),
+            "provider_version": trim_execution.get("provider_version"),
+            "profile_hash": job.get("profile_hash"),
+            "target_format": job.get("target_format"),
+            "tool_versions": trim_execution.get("tool") or {},
+            "execution_path": (
+                "pretrim"
+                if trim_execution.get("version")
+                else "legacy"
+            ),
+            "stages": {},
+            "episode_prepare": [],
+            "resources": {"start": _resource_snapshot()},
+        }
+        self._performance_context.report = report
+        return report
+
+    def _record_episode_metrics(self, report, metrics):
+        if not isinstance(metrics, dict):
+            return
+        report["episode_prepare"].append(metrics)
+
+    def _finish_performance(self, job, report, *, error=None):
+        if report.get("finished_at") is not None:
+            return
+        report["finished_at"] = now()
+        report["state"] = job.get("state")
+        report["failure_stage"] = (
+            job.get("stage")
+            if error is not None
+            or job.get("state") in {"FAILED", "INTERRUPTED", "QUARANTINED"}
+            else None
+        )
+        if report.get("created_at") is not None and report.get("started_at") is not None:
+            report["queue_seconds"] = max(
+                0.0,
+                float(report["started_at"]) - float(report["created_at"]),
+            )
+        resources = report.setdefault("resources", {})
+        end = _resource_snapshot()
+        start = resources.get("start") or {}
+        resources["end"] = end
+        if end.get("max_rss_bytes") is not None:
+            resources["peak_rss_bytes"] = int(end["max_rss_bytes"])
+        if start.get("cpu_seconds") is not None and end.get("cpu_seconds") is not None:
+            resources["cpu_seconds"] = max(
+                0.0, float(end["cpu_seconds"]) - float(start["cpu_seconds"])
+            )
+        io_start = (start.get("logical_io") or {}).get("rchar")
+        io_end = (end.get("logical_io") or {}).get("rchar")
+        if io_start is not None and io_end is not None:
+            resources["logical_read_bytes"] = max(0, int(io_end) - int(io_start))
+        io_start = (start.get("logical_io") or {}).get("wchar")
+        io_end = (end.get("logical_io") or {}).get("wchar")
+        if io_start is not None and io_end is not None:
+            resources["logical_write_bytes"] = max(0, int(io_end) - int(io_start))
+        if error is not None:
+            report["error_type"] = type(error).__name__
+        episodes = report.get("episode_prepare") or []
+        report["episode_prepare_count"] = len(episodes)
+        report["episode_prepare_totals"] = {
+            key: round(sum(float(item.get(key) or 0.0) for item in episodes), 6)
+            for key in (
+                "file_hash_seconds",
+                "source_snapshot_seconds",
+                "provider_prepare_seconds",
+                "provider_quality_seconds",
+                "total_seconds",
+            )
+        }
+        report["episode_prepare_totals"]["source_snapshot_bytes"] = sum(
+            int(item.get("source_snapshot_bytes") or 0) for item in episodes
+        )
+        attempt = report.get("attempt_id")
+        identifier = f"{job['id']}-{attempt or 'local'}"
+        path = self.settings.root / "reports/performance" / f"{identifier}.json"
+        try:
+            atomic_json(path, report)
+        except Exception:
+            log.exception("failed to write internal performance report for %s", job["id"])
+        finally:
+            if self._performance_report is report:
+                self._performance_context.report = None
 
     def command(
         self,
@@ -632,20 +990,53 @@ class JobRunner:
         if stdin is not None and (self.settings.slurm or {}).get("enabled"):
             # One Slurm task receives the request and owns the Episode pool.
             argv.insert(1, "--ntasks=1")
-        code = self._run_logged_process(
-            argv,
-            stdout,
-            stderr,
-            operation=f"{name} 远端命令",
-            timeout=self.settings.command_timeout if timeout is None else timeout,
-            cancel_event=cancel_event,
-            on_poll=None if on_output is None else lambda: on_output(stdout),
-            start_new_session=True,
-            cwd=work,
-            env=self.settings.tool_environment(),
-            remote_env=remote_env,
-            stdin=stdin,
-        )
+        submission_id = None
+        attempt_id = self._current_attempt_id()
+        program = Path(str(argv[0])).name if argv else ""
+        if (
+            attempt_id
+            and (self.settings.slurm or {}).get("enabled")
+            and program in {"srun", "sbatch"}
+            and "--jobid" not in argv
+            and hasattr(self.store, "begin_submission")
+        ):
+            submission_id = self.store.begin_submission(
+                attempt_id,
+                "slurm_step",
+                job_name=str((self.settings.slurm or {}).get("job_name") or name),
+                work_dir=str(Path(work).resolve()),
+                command_summary={"executable": program, "step": name},
+            )
+        try:
+            code = self._run_logged_process(
+                argv,
+                stdout,
+                stderr,
+                operation=f"{name} 远端命令",
+                timeout=self.settings.command_timeout if timeout is None else timeout,
+                cancel_event=cancel_event,
+                on_poll=None if on_output is None else lambda: on_output(stdout),
+                start_new_session=True,
+                cwd=work,
+                env=self.settings.tool_environment(),
+                remote_env=remote_env,
+                stdin=stdin,
+            )
+        except BaseException as exc:
+            if submission_id and hasattr(self.store, "mark_submission_unknown"):
+                try:
+                    self.store.mark_submission_unknown(
+                        submission_id,
+                        f"external step outcome unknown: {type(exc).__name__}",
+                    )
+                except Exception:
+                    log.exception("failed to isolate unknown Slurm step %s", submission_id)
+            raise
+        if submission_id:
+            self.store.mark_submission_submitted(submission_id)
+            self.store.finish_submission(
+                submission_id, state="COMPLETED" if code == 0 else "FAILED"
+            )
         if name in {"convert", "merge", "trim", "subtask-export"}:
             self._share_user_work(work)
         return code, stdout, stderr
@@ -753,26 +1144,27 @@ class JobRunner:
         session = self.execution_session
         if session is None:
             return
-        result = self.user_sessions.run(
-            session,
-            [
-                "/usr/bin/find",
-                str(work),
-                "!",
-                "-type",
-                "l",
-                "-user",
-                str(session.uid),
-                "-exec",
-                "/usr/bin/chmod",
-                "a+rwX",
-                "{}",
-                "+",
-            ],
-            capture_output=True,
-            text=True,
-            timeout=300,
-        )
+        with self._measure_stage("permissions"):
+            result = self.user_sessions.run(
+                session,
+                [
+                    "/usr/bin/find",
+                    str(work),
+                    "!",
+                    "-type",
+                    "l",
+                    "-user",
+                    str(session.uid),
+                    "-exec",
+                    "/usr/bin/chmod",
+                    "a+rwX",
+                    "{}",
+                    "+",
+                ],
+                capture_output=True,
+                text=True,
+                timeout=300,
+            )
         if result.returncode:
             raise DomainError(
                 "无法发布 Slurm 用户的输出权限："
@@ -885,6 +1277,31 @@ class JobRunner:
             argv += [str(value) for value in config["extra_args"]]
         stdout = work / "slurm-allocation.stdout.log"
         stderr = work / "slurm-allocation.stderr.log"
+        submission_id = None
+        attempt_id = self._current_attempt_id()
+        if attempt_id and hasattr(self.store, "begin_submission"):
+            session = self.execution_session
+            submission_id = self.store.begin_submission(
+                attempt_id,
+                "slurm_allocation",
+                job_name=job_name,
+                work_dir=str(work.resolve()),
+                execution_identity={
+                    "slurm_user": getattr(session, "username", None),
+                    "uid": getattr(session, "uid", None),
+                    "auth_method": (
+                        "h800-ssh" if session is not None else "service-account"
+                    ),
+                },
+                command_summary={
+                    "executable": Path(salloc).name,
+                    "partition": str(config.get("partition", "dev")),
+                    "cpus_per_task": int(config.get("cpus_per_task", 16)),
+                    "mem": str(config.get("mem", "64G")),
+                    "time": str(config.get("time", "02:00:00")),
+                },
+            )
+            self._allocation_context.submission_id = submission_id
         try:
             code = self._run_logged_process(
                 argv,
@@ -903,9 +1320,27 @@ class JobRunner:
             job_id = self._allocation_id(job_name, work)
             if job_id is None:
                 raise DomainError("Slurm 未返回分配编号")
+            if submission_id and hasattr(self.store, "mark_submission_submitted"):
+                self.store.mark_submission_submitted(
+                    submission_id,
+                    slurm_job_id=job_id,
+                    result={"returncode": code},
+                )
             self.allocation_id = job_id
             return job_id
-        except BaseException:
+        except BaseException as exc:
+            if submission_id and hasattr(self.store, "mark_submission_unknown"):
+                try:
+                    self.store.mark_submission_unknown(
+                        submission_id,
+                        f"Slurm allocation outcome unknown: {type(exc).__name__}",
+                    )
+                except Exception:
+                    log.exception(
+                        "failed to isolate unknown Slurm allocation %s",
+                        submission_id,
+                    )
+            self._allocation_context.submission_id = None
             # Also cancels a pending allocation when shutdown interrupts salloc.
             self._cancel_allocation("--name", job_name)
             raise
@@ -948,22 +1383,97 @@ class JobRunner:
         job_id = getattr(self, "allocation_id", None)
         if not job_id:
             return
+        submission_id = getattr(self._allocation_context, "submission_id", None)
         self.allocation_id = None
-        self._cancel_allocation(job_id)
+        self._allocation_context.submission_id = None
+        cancelled = self._cancel_allocation(job_id)
+        if submission_id and cancelled:
+            cancelled = self._allocation_gone(str(job_id))
+        if submission_id and hasattr(self.store, "finish_submission"):
+            try:
+                if cancelled:
+                    self.store.finish_submission(
+                        submission_id, state="COMPLETED"
+                    )
+                else:
+                    if hasattr(self.store, "mark_submission_unknown"):
+                        self.store.mark_submission_unknown(
+                            submission_id,
+                            "Slurm allocation cancellation was not verified; "
+                            "awaiting reconciliation",
+                        )
+                    else:
+                        self.store.finish_submission(
+                            submission_id,
+                            state="FAILED",
+                            error=(
+                                "Slurm allocation cancellation was not verified"
+                            ),
+                        )
+            except Exception:
+                log.exception(
+                    "failed to finish Slurm allocation submission %s", submission_id
+                )
 
-    def _cancel_allocation(self, *args):
+    def _cancel_allocation(self, *args) -> bool:
         scancel = executable_path("scancel")
         if scancel is None:
-            return
+            log.warning("scancel unavailable; allocation cancellation unverified")
+            return False
         try:
-            self._run(
+            result = self._run(
                 [scancel, *args],
                 capture_output=True,
                 timeout=10,
                 cwd=self.settings.root,
             )
-        except subprocess.SubprocessError:
-            pass
+        except Exception as exc:
+            log.warning("scancel failed: %s", exc)
+            return False
+        if getattr(result, "returncode", 1) != 0:
+            return False
+        return True
+
+    def _allocation_gone(self, job_id: str) -> bool:
+        """Confirm the allocation left squeue; scancel exit 0 alone is not enough."""
+
+        squeue = executable_path("squeue")
+        if squeue is None:
+            return False
+        deadline = time.monotonic() + 10
+        while time.monotonic() < deadline:
+            try:
+                result = self._run(
+                    [
+                        squeue,
+                        "--job",
+                        job_id,
+                        "--noheader",
+                        "--format=%i|%T",
+                    ],
+                    capture_output=True,
+                    text=True,
+                    timeout=10,
+                    cwd=self.settings.root,
+                )
+            except Exception:
+                return False
+            returncode = getattr(result, "returncode", 1)
+            stdout = str(getattr(result, "stdout", "") or "")
+            stderr = str(getattr(result, "stderr", "") or "")
+            if returncode == 0:
+                present = any(
+                    line.startswith(f"{job_id}|")
+                    for line in stdout.splitlines()
+                    if line.strip()
+                )
+                if not present:
+                    return True
+            elif "invalid job id" in (stdout + stderr).casefold():
+                return True
+            if self.shutdown_requested.wait(0.5):
+                return False
+        return False
 
     def _cpu_budget(self):
         """CPU budget for one job's steps and video workers.
@@ -1056,21 +1566,29 @@ class JobRunner:
 
     def _auto_enqueue(self):
         if self.settings.auto_process:
-            for upload in self.store.all("upload"):
-                if (
-                    upload["state"] == "COMMITTED"
+            if hasattr(self.store, "pending_conversion_uploads"):
+                uploads = self.store.pending_conversion_uploads()
+            else:
+                uploads = [
+                    upload
+                    for upload in self.store.all("upload")
+                    if upload["state"] == "COMMITTED"
                     and not upload.get("imported")
                     and upload.get("instruction", "").strip()
                     and not any(
                         upload["id"] in j.get("upload_ids", [j.get("upload_id")])
                         for j in self.store.all("job")
                     )
-                ):
-                    self.enqueue(upload["id"])
+                ]
+            for upload in uploads:
+                self.enqueue(upload["id"])
 
     def _release_slot(self, identifier):
         self._active.pop(identifier, None)
         self._source_reservations.pop(identifier, None)
+        attempt_id = self._active_attempts.pop(identifier, None)
+        if attempt_id and hasattr(self.store, "finish_attempt"):
+            self.store.finish_attempt(attempt_id)
 
     def _reap(self):
         for identifier, future in list(self._active.items()):
@@ -1100,8 +1618,24 @@ class JobRunner:
     def _claim(self):
         if self.shutdown_requested.is_set():
             return None
+        if hasattr(self.store, "claim_work"):
+            claimed = self.store.claim_work(
+                "job",
+                max_running=self.settings.max_concurrent_jobs,
+                running_updates={
+                    "stage": "准备执行作业",
+                    "started_at": now(),
+                },
+            )
+            if claimed is None:
+                return None
+            job, attempt_id = claimed
+            self._active[job["id"]] = None
+            self._source_reservations[job["id"]] = self._job_resources(job)
+            self._active_attempts[job["id"]] = attempt_id
+            return job
         reserved = set().union(*self._source_reservations.values())
-        queued = [j for j in self.store.all("job") if j["state"] == "QUEUED"]
+        queued = self.store.query_records("job", states={"QUEUED"})
         for job in reversed(queued):
             resources = self._job_resources(job)
             if reserved & resources:
@@ -1117,58 +1651,115 @@ class JobRunner:
         with self.lock:
             if self.shutdown_requested.is_set():
                 return False
-            reserved = set().union(*self._source_reservations.values())
-            queued = [row for row in self.store.all(kind) if row["state"] == "QUEUED"]
-            for row in reversed(queued):
+            attempt_id = None
+            if hasattr(self.store, "claim_work"):
+                claimed = self.store.claim_work(
+                    kind, running_updates={"started_at": now()}
+                )
+                if claimed is None:
+                    return False
+                row, attempt_id = claimed
                 identifier = f"{kind}:{row['id']}"
-                resources = self._job_resources(
+                self._source_reservations[identifier] = self._job_resources(
                     {"id": identifier, "source_job_id": row["job_id"]}
                 )
-                if reserved & resources:
-                    continue
-                (save or worker.save)(row, state="RUNNING", started_at=now())
-                self._source_reservations[identifier] = resources
-                break
             else:
-                return False
+                reserved = set().union(*self._source_reservations.values())
+                queued = self.store.query_records(kind, states={"QUEUED"})
+                for row in reversed(queued):
+                    identifier = f"{kind}:{row['id']}"
+                    resources = self._job_resources(
+                        {"id": identifier, "source_job_id": row["job_id"]}
+                    )
+                    if reserved & resources:
+                        continue
+                    (save or worker.save)(row, state="RUNNING", started_at=now())
+                    self._source_reservations[identifier] = resources
+                    break
+                else:
+                    return False
+        scope = (
+            self.store.bind_attempt(attempt_id)
+            if attempt_id and hasattr(self.store, "bind_attempt")
+            else nullcontext()
+        )
         try:
-            with self.bind_record_session(row):
-                (run or worker.run)(row)
-        except Exception as exc:
-            (save or worker.save)(
-                row,
-                state="FAILED",
-                stage="任务失败",
-                error=str(exc),
-                finished_at=now(),
-            )
+            with scope:
+                try:
+                    with self.bind_record_session(row):
+                        (run or worker.run)(row)
+                except Exception as exc:
+                    try:
+                        (save or worker.save)(
+                            row,
+                            state="FAILED",
+                            stage="任务失败",
+                            error=str(exc),
+                            finished_at=now(),
+                        )
+                    except DomainError as save_exc:
+                        if save_exc.code != 409:
+                            raise
+                        log.warning(
+                            "discarded stale failure write kind=%s id=%s",
+                            kind,
+                            row.get("id"),
+                        )
         finally:
             with self.lock:
                 self._source_reservations.pop(identifier, None)
+            if attempt_id and hasattr(self.store, "finish_attempt"):
+                self.store.finish_attempt(attempt_id)
         return True
 
-    def _execute_job(self, job):
-        try:
-            with self.bind_record_session(job):
+    def _execute_job(self, job, attempt_id=None):
+        if attempt_id is None:
+            attempt_id = self._active_attempts.get(job["id"])
+        scope = (
+            self.store.bind_attempt(attempt_id)
+            if attempt_id and hasattr(self.store, "bind_attempt")
+            else nullcontext()
+        )
+        with scope:
+            try:
+                with self.bind_record_session(job):
+                    try:
+                        if self.shutdown_requested.is_set():
+                            raise InterruptedError("Worker 收到停止请求")
+                        self.run(job)
+                    finally:
+                        if self.allocation_id:
+                            self._close_allocation()
+            except InterruptedError as exc:
                 try:
-                    if self.shutdown_requested.is_set():
-                        raise InterruptedError("Worker 收到停止请求")
-                    self.run(job)
-                finally:
-                    if self.allocation_id:
-                        self._close_allocation()
-        except InterruptedError as exc:
-            self.save(
-                job,
-                state="INTERRUPTED",
-                stage="Worker 已停止",
-                error=str(exc),
-                finished_at=now(),
-            )
-        except Exception as exc:
-            self.save(
-                job, state="FAILED", stage="任务失败", error=str(exc), finished_at=now()
-            )
+                    self.save(
+                        job,
+                        state="INTERRUPTED",
+                        stage="Worker 已停止",
+                        error=str(exc),
+                        finished_at=now(),
+                    )
+                except DomainError as save_exc:
+                    if save_exc.code != 409:
+                        raise
+                    log.warning(
+                        "discarded stale interrupt write job=%s", job.get("id")
+                    )
+            except Exception as exc:
+                try:
+                    self.save(
+                        job,
+                        state="FAILED",
+                        stage="任务失败",
+                        error=str(exc),
+                        finished_at=now(),
+                    )
+                except DomainError as save_exc:
+                    if save_exc.code != 409:
+                        raise
+                    log.warning(
+                        "discarded stale failure write job=%s", job.get("id")
+                    )
 
     def dispatch(self):
         """Fill free execution slots without blocking the other Server queues."""
@@ -1190,13 +1781,27 @@ class JobRunner:
                 job = self._claim()
                 if job is None:
                     break
+                attempt_id = self._active_attempts.get(job["id"])
                 try:
                     self._active[job["id"]] = self._executor.submit(
-                        self._execute_job, job
+                        self._execute_job, job, attempt_id
                     )
                 except Exception:
-                    self._release_slot(job["id"])
-                    self.save(job, state="QUEUED", stage="等待 Worker", started_at=None)
+                    if attempt_id and hasattr(self.store, "requeue_attempt"):
+                        self._active.pop(job["id"], None)
+                        self._source_reservations.pop(job["id"], None)
+                        self._active_attempts.pop(job["id"], None)
+                        self.store.requeue_attempt(
+                            attempt_id, reason="executor submit failed"
+                        )
+                    else:
+                        self._release_slot(job["id"])
+                        self.save(
+                            job,
+                            state="QUEUED",
+                            stage="等待 Worker",
+                            started_at=None,
+                        )
                     raise
                 launched = True
             return launched
@@ -1231,8 +1836,9 @@ class JobRunner:
         with self.lock:
             self._reap()
 
-    def _episode_source(self, job, runtime, profile, index, uid):
-        upload = self.store.get("upload", uid)
+    def _episode_source(self, job, runtime, profile, index, uid, upload=None):
+        if upload is None:
+            upload = self.store.get("upload", uid)
         manifest = self.ingest.manifest(upload, fresh=True)
         if upload["state"] != "COMMITTED" or upload[
             "manifest_hash"
@@ -1266,8 +1872,11 @@ class JobRunner:
             or manifest["profile"]["robot_type"] != profile["robot_type"]
         ):
             raise DomainError("采集模式或机器人类型与转换配置不匹配")
+        recorded_profile_hash = (
+            job["profile_hash"] if "profile_hash" in job else digest(profile)
+        )
         accepted_hashes = {
-            job.get("profile_hash", digest(profile)),
+            recorded_profile_hash,
             *job.get(
                 "accepted_capture_profile_hashes",
                 runtime.accepted_capture_profile_hashes,
@@ -1280,11 +1889,18 @@ class JobRunner:
             raise DomainError(
                 "上传 Profile 与服务器批准版本不同；请审核后将兼容摘要加入该 Runtime"
             )
-        return {
+        source = {
             "index": index,
             "raw_path": upload["raw_path"],
             "files": manifest["files"],
-        }, {
+            "digest": digest(manifest["files"]),
+            "upload_id": uid,
+            "manifest_hash": upload["manifest_hash"],
+            "capture_profile_hash": manifest["profile_hash"],
+        }
+        if isinstance(upload.get("image_validation_v1"), dict):
+            source["image_validation"] = upload["image_validation_v1"]
+        return source, {
             "session_id": manifest["session_id"],
             "robot_id": manifest["robot_id"],
             "manifest_hash": upload["manifest_hash"],
@@ -1292,7 +1908,17 @@ class JobRunner:
         }
 
     def _prepare_in_slurm(
-        self, job, work, provider, profile, options, synthetic, sources, *, total
+        self,
+        job,
+        work,
+        provider,
+        profile,
+        options,
+        synthetic,
+        sources,
+        *,
+        total,
+        context=None,
     ):
         worker_limit = episode_worker_limit(self.settings.slurm)
         spec = {
@@ -1302,6 +1928,7 @@ class JobRunner:
             "synthetic": synthetic,
             "workers": worker_limit,
             "sources": sources,
+            "context": context or {},
             "tools": {
                 "letools_bin": self.settings.letools_bin,
                 "tianji_provider_bin": self.settings.tianji_provider_bin,
@@ -1337,7 +1964,8 @@ class JobRunner:
                 show_progress()
 
         self.save(job, stage=f"等待 Slurm 资源 · 核验与对齐 {prechecked}/{total} 个 Episode")
-        allocation = self._open_allocation(work)
+        with self._measure_stage("resource_request"):
+            allocation = self._open_allocation(work)
         show_progress()
         # Keep the worker instruction and report off the shared dataset tree.
         with (
@@ -1442,6 +2070,7 @@ class JobRunner:
         if job.get("operation") in {"stationary_trim", "manual_trim"}:
             self.trims.run(job)
             return
+        performance = self._start_performance(job)
         self.save(
             job,
             state="RUNNING",
@@ -1451,6 +2080,21 @@ class JobRunner:
         # A failed job must not leave an allocation holding CPUs until its wall
         # clock runs out, so every exit path releases it.
         self.allocation_id = None
+        episode_diagnostics = []
+        last_diagnostic_flush = 0
+
+        def flush_episode_diagnostics():
+            nonlocal last_diagnostic_flush
+            if last_diagnostic_flush != len(episode_diagnostics):
+                self.save(job, episode_diagnostics=list(episode_diagnostics))
+                last_diagnostic_flush = len(episode_diagnostics)
+
+        def record_episode_diagnostic(row):
+            nonlocal last_diagnostic_flush
+            episode_diagnostics.append(row)
+            if len(episode_diagnostics) - last_diagnostic_flush >= 16:
+                flush_episode_diagnostics()
+
         try:
             prepare_storage(self.settings, job)
             work = storage_path(self.settings, job, "work", job["id"])
@@ -1459,6 +2103,19 @@ class JobRunner:
             runtime = self.runtime_for_job(job)
             provider = self.catalog.provider(runtime)
             profile = job.get("profile") or runtime.profile
+            service = provider_service_capabilities(provider, profile)
+            conversion = service.get("conversion") or {}
+            if not conversion.get("available", True):
+                self.save(
+                    job,
+                    state="BLOCKED",
+                    stage="Runtime 不支持该操作",
+                    error=conversion.get("reason")
+                    or "所选 Runtime 不支持原始数据转换",
+                    finished_at=now(),
+                )
+                self._finish_performance(job, performance)
+                return
             self.save(
                 job,
                 profile=profile,
@@ -1478,6 +2135,7 @@ class JobRunner:
                     error="；".join(item["message"] for item in blockers),
                     finished_at=now(),
                 )
+                self._finish_performance(job, performance)
                 return
             if not synthetic:
                 provider.validate_profile(profile)
@@ -1487,7 +2145,20 @@ class JobRunner:
             ids = job.get("upload_ids", [job["upload_id"]])
             policy = validate_episode_policy(job.get("invalid_episode_policy", "fail"))
             reports, robot_reports, sources = [], [], []
-            episode_diagnostics = []
+            accepted_plans = []
+            trim_execution = job.get("trim_execution")
+            prepare_context = self._prepare_context(job)
+            try:
+                upload_rows = {
+                    row["id"]: row for row in self._load_uploads(ids)
+                }
+            except DomainError:
+                upload_rows = {}
+                for uid in ids:
+                    try:
+                        upload_rows[uid] = self.store.get("upload", uid)
+                    except DomainError as exc:
+                        upload_rows[uid] = exc
             aligned = work / "aligned"
             aligned.mkdir()
             dimensions = None
@@ -1500,16 +2171,21 @@ class JobRunner:
                 and self.settings.slurm.get("enabled")
                 and self.settings.conversion_prepare_in_allocation
             )
-            source_details, prepared_episodes = {}, {}
+            prepare_started = time.perf_counter_ns()
+            source_details, source_records, prepared_episodes = {}, {}, {}
             if parallel_prepare:
                 batch = []
                 for index, uid in enumerate(ids):
                     if self.shutdown_requested.is_set():
                         raise InterruptedError("Worker 收到停止请求")
                     try:
+                        upload = upload_rows.get(uid)
+                        if isinstance(upload, Exception):
+                            raise upload
                         source, source_details[index] = self._episode_source(
-                            job, runtime, profile, index, uid
+                            job, runtime, profile, index, uid, upload=upload
                         )
+                        source_records[index] = source
                         batch.append(source)
                     except InterruptedError:
                         raise
@@ -1518,14 +2194,18 @@ class JobRunner:
                 if batch:
                     allocation, results = self._prepare_in_slurm(
                         job, work, provider, profile, options, synthetic, batch,
-                        total=len(ids),
+                        total=len(ids), context=prepare_context,
                     )
                     prepared_episodes.update(results)
                 self.save(job, stage="汇总 Episode 核验结果")
             for index, uid in enumerate(ids):
                 if self.shutdown_requested.is_set():
                     raise InterruptedError("Worker 收到停止请求")
-                if not parallel_prepare:
+                if not parallel_prepare and (
+                    index == 0
+                    or (index + 1) % 16 == 0
+                    or index + 1 == len(ids)
+                ):
                     self.save(
                         job,
                         stage=f"核验与对齐 episode {index + 1}/{len(ids)}",
@@ -1535,15 +2215,27 @@ class JobRunner:
                     if parallel_prepare:
                         prepared = prepared_episodes[index]
                         source_info = source_details.get(index)
+                        source = source_records.get(index)
                     else:
+                        upload = upload_rows.get(uid)
+                        if isinstance(upload, Exception):
+                            raise upload
                         source, source_info = self._episode_source(
-                            job, runtime, profile, index, uid
+                            job, runtime, profile, index, uid, upload=upload
                         )
+                        source_records[index] = source
                         prepared = prepare_episode(
-                            source, work, provider, profile, options, synthetic
+                            source,
+                            work,
+                            provider,
+                            profile,
+                            options,
+                            synthetic,
+                            context=prepare_context,
                         )
                     if prepared["passed"] is not True:
-                        episode_diagnostics.append(
+                        prepared.pop("metrics", None)
+                        record_episode_diagnostic(
                             {
                                 **prepared,
                                 "episode_index": index,
@@ -1551,8 +2243,12 @@ class JobRunner:
                                 "output_episode_index": None,
                             }
                         )
-                        self.save(job, episode_diagnostics=episode_diagnostics)
                         continue
+                    self._record_episode_metrics(
+                        performance, prepared.pop("metrics", None)
+                    )
+                    frame_plan = prepared.get("frame_plan")
+                    proposed_output_frames = prepared.get("output_frames")
                     aligned_path = confined(work, f"sources/{index}/{prepared['path']}")
                     aligned_kind = prepared["kind"]
                     valid_output = {
@@ -1574,6 +2270,32 @@ class JobRunner:
                         )
                     dimensions = shapes
                     output_index = len(reports)
+                    if trim_execution is not None:
+                        if source is None:
+                            raise DomainError("转换裁剪缺少源 Episode 快照")
+                        output_frames = self._validate_frame_plan(
+                            frame_plan,
+                            trim_execution,
+                            source,
+                            provider_id=provider.id,
+                            report_frames=prepared["frames"],
+                        )
+                        if (
+                            proposed_output_frames is not None
+                            and proposed_output_frames != output_frames
+                        ):
+                            raise DomainError("转换裁剪输出帧数与计划不一致")
+                        plan = {
+                            **frame_plan,
+                            "episode_index": output_index,
+                            "upload_id": uid,
+                        }
+                    else:
+                        if frame_plan is not None:
+                            raise DomainError(
+                                "任务快照未启用前置裁剪，但核验返回了裁剪计划"
+                            )
+                        plan = None
                     episode_name = f"episode{output_index:0{index_width}d}"
                     target = (
                         aligned / f"{episode_name}.hdf5"
@@ -1581,6 +2303,8 @@ class JobRunner:
                         else aligned / episode_name
                     )
                     os.replace(aligned_path, target)
+                    if plan is not None:
+                        accepted_plans.append(plan)
                     reports.append(
                         {
                             **prepared,
@@ -1605,7 +2329,7 @@ class JobRunner:
                             **source_info,
                         }
                     )
-                    episode_diagnostics.append(
+                    record_episode_diagnostic(
                         {
                             "episode_index": index,
                             "upload_id": uid,
@@ -1615,9 +2339,10 @@ class JobRunner:
                         }
                     )
                 except InterruptedError:
+                    flush_episode_diagnostics()
                     raise
                 except Exception as exc:
-                    episode_diagnostics.append(
+                    record_episode_diagnostic(
                         {
                             "episode_index": index,
                             "upload_id": uid,
@@ -1625,7 +2350,10 @@ class JobRunner:
                             "output_episode_index": None,
                         }
                     )
-                self.save(job, episode_diagnostics=episode_diagnostics)
+            flush_episode_diagnostics()
+            performance["stages"]["prepare"] = round(
+                (time.perf_counter_ns() - prepare_started) / 1e9, 6
+            )
             failed = [row for row in episode_diagnostics if not row["passed"]]
             skipped = [row for row in failed if policy == "skip" and row["skippable"]]
             fatal = [row for row in failed if policy == "fail" or not row["skippable"]]
@@ -1637,6 +2365,7 @@ class JobRunner:
                 "failed_count": len(fatal),
                 "skipped": skipped,
             }
+            flush_episode_diagnostics()
             self.save(job, selection_report=selection)
             atomic_json(
                 work / "episode-selection.json",
@@ -1670,6 +2399,23 @@ class JobRunner:
                     "episodes": robot_reports,
                 }
             )
+            alignment_frames = job["alignment_report"]["frames"]
+            if trim_execution is not None:
+                if len(accepted_plans) != len(reports):
+                    raise DomainError("前置裁剪计划数量与入选 Episode 数量不一致")
+                if {
+                    plan["source_episode_index"] for plan in accepted_plans
+                } != {report["source_episode_index"] for report in reports}:
+                    raise DomainError("前置裁剪计划与入选 Episode 编号不一致")
+                if (
+                    sum(plan["frames"] for plan in accepted_plans)
+                    != alignment_frames
+                ):
+                    raise DomainError("前置裁剪计划帧数与对齐报告不一致")
+                atomic_json(
+                    work / "trim-plans.json",
+                    {"execution": trim_execution, "plans": accepted_plans},
+                )
             atomic_json(work / "alignment-report.json", job["alignment_report"])
             atomic_json(work / "robot-report.json", job["robot_report"])
             atomic_json(
@@ -1683,7 +2429,11 @@ class JobRunner:
                     "instruction": job["instruction"],
                     "runtime_id": runtime.id,
                     "provider": provider.id,
-                    "profile_hash": job.get("profile_hash", digest(profile)),
+                    "profile_hash": (
+                        job["profile_hash"]
+                        if "profile_hash" in job
+                        else digest(profile)
+                    ),
                     "job_id": job["id"],
                     "expected_tool_commit": "1c417cc9c205f85cd01a5e5860646f1594738354",
                     **provider.lineage_metadata(profile),
@@ -1703,7 +2453,8 @@ class JobRunner:
                     "video_encoding": {"codec": "libx264", "pixel_format": "yuv420p"},
                 },
             )
-            share_data_tree(work)
+            with self._measure_stage("permissions"):
+                self._share_work_inputs(work)
             if job["processing_mode"] == "demo":
                 self.save(
                     job,
@@ -1711,6 +2462,7 @@ class JobRunner:
                     stage="演示对齐完成（未转换 LeRobot、未运行 Doctor）",
                     finished_at=now(),
                 )
+                self._finish_performance(job, performance)
                 return
             executable = executable_path(self.settings.letools_bin)
             if not executable:
@@ -1719,13 +2471,15 @@ class JobRunner:
                 )
             # One allocation for this job's whole toolchain chain.
             if allocation is None:
-                allocation = self._open_allocation(work)
-            code, _, err = self.command(
-                [executable, "doctor", "environment"],
-                work,
-                "environment",
-                allocation=allocation,
-            )
+                with self._measure_stage("resource_request"):
+                    allocation = self._open_allocation(work)
+            with self._measure_stage("environment_diagnostic"):
+                code, _, err = self.command(
+                    [executable, "doctor", "environment"],
+                    work,
+                    "environment",
+                    allocation=allocation,
+                )
             if code:
                 raise DomainError(
                     "letools 环境诊断失败：" + err.read_text(errors="replace")[-1200:]
@@ -1739,25 +2493,94 @@ class JobRunner:
                 profile=profile,
                 job=job,
             )
-            code, _, err = self._convert(job, args, executable, work, allocation)
+            with self._measure_stage("convert"):
+                code, _, err = self._convert(
+                    job, args, executable, work, allocation
+                )
             if code:
                 raise DomainError(
                     f"转换失败（{code}）：{err.read_text(errors='replace')[-2000:]}"
                 )
+            try:
+                converter = json.loads((work / "convert.json").read_text())
+                video_execute_stage = (
+                    (converter.get("stages") or {}).get("video_execute") or {}
+                )
+                video_execute = video_execute_stage.get("elapsed_seconds")
+                if isinstance(video_execute, (int, float)) and not isinstance(
+                    video_execute, bool
+                ):
+                    performance.setdefault("converter", {}).update(
+                        {
+                        "video_execute_seconds": float(video_execute)
+                        }
+                    )
+                reported_encoded = converter.get("encoded_frames")
+                if reported_encoded is None:
+                    reported_encoded = video_execute_stage.get("encoded_frames")
+                if type(reported_encoded) is int and reported_encoded >= 0:
+                    performance.setdefault("video", {})[
+                        "reported_encoded_frames"
+                    ] = reported_encoded
+            except (OSError, ValueError, TypeError, AttributeError):
+                pass
             # The converter runs as the submitting H800 user. Publish its output
             # before the service process applies trusted provider metadata.
-            share_data_tree(work / "dataset")
+            with self._measure_stage("permissions"):
+                share_data_tree(work / "dataset")
             provider.patch_dataset_info(work / "dataset", profile, synthetic=synthetic)
             # Run after the provider's atomic metadata rewrite, and before the
             # dataset becomes available to previews or downstream users. This
             # also fixes restrictive modes created inside a Slurm allocation.
-            share_data_tree(work)
+            with self._measure_stage("permissions"):
+                self._share_patched_metadata(
+                    provider,
+                    work / "dataset",
+                    profile,
+                    synthetic=synthetic,
+                )
+                self._share_work_root(work)
             info = json.loads((work / "dataset/meta/info.json").read_text())
             expected_episodes = len(reports)
             expected_frames = job["alignment_report"]["frames"]
-            if job.get("trim_idle_frames"):
+            verified_by_finalize = False
+            if trim_execution is not None:
+                with self._measure_stage("trim_finalize"):
+                    trimmed = self.trims.finalize_pretrimmed(
+                        job,
+                        work,
+                        allocation,
+                        info,
+                        accepted_plans,
+                        trim_execution,
+                    )
+                expected_episodes = trimmed["episodes"]
+                expected_frames = trimmed["frames"]
+                verified_by_finalize = bool(trimmed.get("verified"))
+                if trim_execution.get("mode") == MODE_STATIONARY:
+                    self.save(
+                        job,
+                        trim_summary=trimmed["summary"],
+                        trim_report=trimmed["report"],
+                        trim_policy=trimmed["policy"],
+                        episode_count=expected_episodes,
+                        frame_count=expected_frames,
+                    )
+                else:
+                    self.save(
+                        job,
+                        interval_summary=trimmed["summary"],
+                        interval_report=trimmed["report"],
+                        interval_policy=trimmed["policy"],
+                        episode_count=expected_episodes,
+                        frame_count=expected_frames,
+                    )
+            elif job.get("trim_idle_frames"):
                 self.save(job, stage="检测并裁剪首尾静止帧")
-                trimmed = self.trims.apply_to_conversion(job, work, allocation, info)
+                with self._measure_stage("trim"):
+                    trimmed = self.trims.apply_to_conversion(
+                        job, work, allocation, info
+                    )
                 expected_episodes = trimmed["episodes"]
                 expected_frames = trimmed["frames"]
                 self.save(
@@ -1770,9 +2593,10 @@ class JobRunner:
                 )
             elif job.get("trim_static_intervals"):
                 self.save(job, stage="检测并删除静止帧")
-                trimmed = self.trims.apply_intervals_to_conversion(
-                    job, work, allocation, info
-                )
+                with self._measure_stage("trim"):
+                    trimmed = self.trims.apply_intervals_to_conversion(
+                        job, work, allocation, info
+                    )
                 expected_episodes = trimmed["episodes"]
                 expected_frames = trimmed["frames"]
                 self.save(
@@ -1783,8 +2607,28 @@ class JobRunner:
                     episode_count=expected_episodes,
                     frame_count=expected_frames,
                 )
+            performance["frames"] = {
+                "input": int(job["alignment_report"]["frames"]),
+                "output": int(expected_frames),
+            }
+            if trim_execution is not None:
+                cameras = sum(
+                    1
+                    for feature in (info.get("features") or {}).values()
+                    if isinstance(feature, dict)
+                    and feature.get("dtype") == "video"
+                )
+                video_report = performance.setdefault("video", {})
+                video_report.setdefault("reported_encoded_frames", None)
+                video_report["expected_encoded_frames"] = int(expected_frames) * cameras
+                if isinstance(trimmed.get("verify"), dict):
+                    video_report["decoded_output_frames"] = trimmed["verify"].get(
+                        "decoded_video_frames"
+                    )
             self.save(job, stage="深度结构验证")
-            self._deep_validate(executable, work, allocation)
+            if not verified_by_finalize:
+                with self._measure_stage("deep_validate"):
+                    self._deep_validate(executable, work, allocation)
             info = json.loads((work / "dataset/meta/info.json").read_text())
             if (
                 info.get("total_episodes") != expected_episodes
@@ -1806,24 +2650,26 @@ class JobRunner:
                     stage="转换完成，可预览或运行 Doctor",
                     finished_at=now(),
                 )
+                self._finish_performance(job, performance)
                 return
             self.save(job, stage="Doctor 全量质检")
-            code, output, err = self.command(
-                [
-                    executable,
+            with self._measure_stage("doctor"):
+                code, output, err = self.command(
+                    [
+                        executable,
+                        "doctor",
+                        "check",
+                        str(work / "dataset"),
+                        "--checks",
+                        ",".join(DOCTOR_CHECK_IDS),
+                        "--ci",
+                        "--fail-on",
+                        "warn",
+                    ],
+                    work,
                     "doctor",
-                    "check",
-                    str(work / "dataset"),
-                    "--checks",
-                    ",".join(DOCTOR_CHECK_IDS),
-                    "--ci",
-                    "--fail-on",
-                    "warn",
-                ],
-                work,
-                "doctor",
-                allocation=allocation,
-            )
+                    allocation=allocation,
+                )
             try:
                 doctor = json.loads(output.read_text())
                 if not isinstance(doctor, dict) or not doctor:
@@ -1833,7 +2679,8 @@ class JobRunner:
                     f"Doctor 未生成有效 JSON，属于任务错误而不是质量通过：{err.read_text(errors='replace')[-1200:]}"
                 ) from exc
             self._close_allocation()
-            share_data_tree(work)
+            with self._measure_stage("permissions"):
+                self._share_work_root(work)
             self.save(job, doctor_report=doctor)
             info = json.loads((work / "dataset/meta/info.json").read_text())
             gate = doctor_gate(doctor, info, code)
@@ -1848,6 +2695,7 @@ class JobRunner:
                     dataset_path=str(work / "dataset"),
                     finished_at=now(),
                 )
+                self._finish_performance(job, performance)
                 return
             self.save(
                 job,
@@ -1860,7 +2708,9 @@ class JobRunner:
                 dataset_path=str(work / "dataset"),
                 finished_at=now(),
             )
+            self._finish_performance(job, performance)
         except InterruptedError as exc:
+            flush_episode_diagnostics()
             self._close_allocation()
             self.save(
                 job,
@@ -1869,8 +2719,11 @@ class JobRunner:
                 error=str(exc),
                 finished_at=now(),
             )
+            self._finish_performance(job, performance, error=exc)
         except Exception as exc:
+            flush_episode_diagnostics()
             self._close_allocation()
             self.save(
                 job, state="FAILED", stage="任务失败", error=str(exc), finished_at=now()
             )
+            self._finish_performance(job, performance, error=exc)

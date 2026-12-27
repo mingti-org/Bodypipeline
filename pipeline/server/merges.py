@@ -9,9 +9,11 @@ import math
 import os
 import shutil
 import stat
+import time
 import uuid
 from contextlib import ExitStack
-from pathlib import Path
+from functools import lru_cache
+from pathlib import Path, PurePosixPath
 
 from pipeline.shared.collections import dataset_name
 from pipeline.shared.core import DomainError, atomic_json, digest, executable_path, now
@@ -29,8 +31,8 @@ from .storage import (
 )
 
 
-def source_snapshot(root: Path) -> dict:
-    """Fingerprint file identities without reading large video payloads or links."""
+def source_entries(root: Path):
+    """List file identities without reading large video payloads or links."""
     entries, size = [], 0
     if any(p.is_symlink() for p in [root, *root.parents]):
         raise DomainError("数据集来源不能包含符号链接", 400)
@@ -58,6 +60,113 @@ def source_snapshot(root: Path) -> dict:
         walk(root)
     except OSError as exc:
         raise DomainError(f"来源文件无法读取或发生变化：{exc}", 409) from exc
+    return entries, size
+
+
+def is_rating_metadata_path(name: str) -> bool:
+    """Return whether a relative path stores Episode metadata with human_rating."""
+    path = PurePosixPath(name)
+    if path.is_absolute() or ".." in path.parts:
+        return False
+    normalized = path.as_posix()
+    return normalized == "meta/episodes.jsonl" or normalized.startswith(
+        "meta/episodes/"
+    )
+
+
+def _rating_metadata_digest(
+    path_text: str, inode: int, size: int, mtime_ns: int, ctime_ns: int
+) -> str:
+    if abs(time.time_ns() - max(mtime_ns, ctime_ns)) < 5_000_000_000:
+        return _rating_metadata_digest_uncached(path_text)
+    return _cached_rating_metadata_digest(path_text, inode, size, mtime_ns, ctime_ns)
+
+
+@lru_cache(maxsize=2048)
+def _cached_rating_metadata_digest(
+    path_text: str, inode: int, size: int, mtime_ns: int, ctime_ns: int
+) -> str:
+    del inode, size, mtime_ns, ctime_ns
+    return _rating_metadata_digest_uncached(path_text)
+
+
+def _rating_metadata_digest_uncached(path_text: str) -> str:
+    """Hash Episode metadata without the human_rating field.
+
+    Recently modified shards bypass the stat-keyed cache because filesystems may
+    coalesce rapid in-place writes with identical size, inode and timestamps.
+    """
+    path = Path(path_text)
+    try:
+        if path.name == "episodes.jsonl":
+            hashed = hashlib.sha256()
+            with path.open("rb") as source:
+                for raw in source:
+                    if not raw.strip():
+                        continue
+                    record = json.loads(raw)
+                    if not isinstance(record, dict):
+                        raise ValueError("Episode 元数据行不是对象")
+                    record.pop("human_rating", None)
+                    encoded = json.dumps(
+                        record,
+                        ensure_ascii=False,
+                        sort_keys=True,
+                        separators=(",", ":"),
+                        allow_nan=False,
+                    ).encode()
+                    hashed.update(len(encoded).to_bytes(8, "big"))
+                    hashed.update(encoded)
+            return hashed.hexdigest()
+        if path.suffix == ".parquet":
+            import pyarrow as pa
+            import pyarrow.parquet as pq
+
+            table = pq.read_table(path)
+            if "human_rating" in table.column_names:
+                table = table.drop_columns(["human_rating"])
+            table = table.replace_schema_metadata(None).combine_chunks()
+            sink = pa.BufferOutputStream()
+            with pa.ipc.new_stream(sink, table.schema) as writer:
+                writer.write_table(table)
+            return hashlib.sha256(sink.getvalue().to_pybytes()).hexdigest()
+        hashed = hashlib.sha256()
+        with path.open("rb") as source:
+            for block in iter(lambda: source.read(1024 * 1024), b""):
+                hashed.update(block)
+        return hashed.hexdigest()
+    except Exception as exc:
+        raise DomainError(
+            f"无法读取 Episode 元数据以确认来源版本：{exc}", 409
+        ) from exc
+
+
+def stable_source_entries(root: Path, entries) -> list:
+    """Keep file identities stable across human_rating-only metadata rewrites."""
+    stable = []
+    for name, inode, size, mtime_ns in entries:
+        if not is_rating_metadata_path(name):
+            stable.append((name, inode, size, mtime_ns))
+            continue
+        path = root / name
+        entry = path.stat()
+        stable.append(
+            (
+                name,
+                _rating_metadata_digest(
+                    str(path),
+                    entry.st_ino,
+                    entry.st_size,
+                    entry.st_mtime_ns,
+                    entry.st_ctime_ns,
+                ),
+            )
+        )
+    return stable
+
+
+def source_snapshot(root: Path) -> dict:
+    entries, size = source_entries(root)
     return {"signature": digest(entries), "bytes": size}
 
 
@@ -228,9 +337,14 @@ class MergeRunner:
                     ),
                 ]
             )
-            for row in self.store.all("job"):
-                if row.get("key") == key and row["state"] in {"QUEUED", "RUNNING"}:
-                    return row
+            existing = self.store.query_records(
+                "job",
+                equals={"key": key},
+                states={"QUEUED", "RUNNING"},
+                limit=1,
+            )
+            if existing:
+                return existing[0]
             job = {
                 "id": str(uuid.uuid4()),
                 "key": key,

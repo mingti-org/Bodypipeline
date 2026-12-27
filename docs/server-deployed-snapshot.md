@@ -1,13 +1,15 @@
 # Server 部署源码快照
 
-本分支于 2026-11-11 同步主 Server 的运行源码，来源版本为
-`20261111-server-list-compact-430cddad`。这是源码快照，不是生产运行目录备份。
+本次同步对应 H800 上 8081 服务的发布版本 `prod-8081-20261224-153153`。
+源码来自运行进程的工作目录。依赖锁、构建脚本和测试取自与该版本源码一致的开发工作区。
 
 ## 同步范围
 
 - `pipeline/server/`：API、接收、转换、质检、标注、数据集管理与 Viewer。
 - `pipeline/shared/`、`pipeline/web/`、`pipeline/cli.py`：Server 依赖的公共逻辑和页面。
-- 部署包包含的 Server Profile、文档、补丁、脚本、依赖锁文件和测试。
+- `pipeline/server/postgres/` 和 `alembic.ini` 包含 PostgreSQL 状态层与版本迁移脚本。
+- `pipeline/server/viewer_frontend/`、`viewer_ui/` 和 `viewer_static/` 包含内置 Viewer 的源码、补丁和已构建资源。
+- `configs/sim-sarm-v1.json` 提供本次新增的仿真数据 Profile。
 - `configs/server.deployed.example.json`：根据实际 Runtime 绑定生成的脱敏配置示例。
 - `configs/agilex-aloha-agx-v2.json` 和
   `configs/g1-sonic11-brainco-approved-20261102.json`：部署额外引用的 Profile；
@@ -32,9 +34,18 @@ Client 实现沿用原 `server` 分支，未从部署包同步。原分支中部
 Profile 中的 `semantics_approved` / `clock_verified` 仅保留源部署的状态，
 不代表新设备已通过现场验证，不得据此跳过接入审批。
 
-## 启动示例
+## 运行模式
 
-在仓库根目录准备依赖与凭据，并创建 `.runtime/imports` 后运行：
+8081 使用 `state_backend=postgres`、`database_mode=postgres`、`viewer_mode=builtin` 和
+`runtime_role=all`。内置 Viewer 与 Server 共用端口。数据库连接信息由部署环境单独提供。
+可通过 `uv run python -m pipeline.server.postgres --help` 查看迁移与核对命令。
+已有数据的环境需要先备份、迁移并核对状态，再切换后端。
+
+本次同步保留线上版本的行为。大批量转换时遇到的 PostgreSQL 文件扩展中断仍待解决。
+
+## 本地启动示例
+
+下列示例沿用分支原有的 JSON 配置和旧版 Viewer 设置。在仓库根目录准备依赖与凭据，并创建 `.runtime/imports` 后运行。
 
 ```bash
 uv sync --locked
@@ -45,7 +56,7 @@ uv run embodied-pipeline server \
 
 代码同步及脱敏操作不修改、重启或重新部署线上服务，也不改写已有 Git 历史。
 
-## 快照验证
+## 历史验证记录（2026-11-11 版）
 
 Python 源码语法、JSON 配置与六个 Runtime 的 Profile 引用均已检查。
 Server 相关 Python 测试两组共计 470 通过、43 跳过、11 失败；

@@ -15,7 +15,7 @@ from pathlib import Path
 from pipeline.shared.core import DomainError, executable_path
 from pipeline.shared.identity import public_execution_record
 
-SCORING_VERSION = "doctor-ff947533-vector-shards-v1"
+SCORING_VERSION = "doctor-ff947533-vector-shards-uqc-v5"
 
 
 def dataset_signature(root: Path) -> str:
@@ -115,6 +115,8 @@ class EpisodeScoreCache:
         with self.lock:
             _, key, signature = self._identity(preview, principal)
             result = self._persisted(key, signature)
+            if self.settings.read_only:
+                return public_execution_record(result)
             if result["state"] not in {"QUEUED", "RUNNING"}:
                 return public_execution_record(result)
             pending = self.pending.get(key)

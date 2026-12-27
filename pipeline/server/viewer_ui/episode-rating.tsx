@@ -24,7 +24,110 @@ type Rating = {
   revision: number;
   updated_at: number | null;
 };
-type Payload = { generation: number; rating: Rating };
+type Payload = {
+  generation: number;
+  rating: Rating;
+  storage?: "lerobot" | "server_only" | "pending" | null;
+};
+type RatingList = {
+  ratings?: { episode: number; score: number | null }[];
+};
+
+const EMPTY_RATINGS = new Map<number, number | null>();
+const RATING_UPDATED_EVENT = "bodypipeline:episode-rating-updated";
+
+function notifyRatingUpdated(detail: {
+  repoId: string;
+  episode: number;
+  score: number | null;
+}) {
+  if (typeof window === "undefined") return;
+  window.dispatchEvent(new CustomEvent(RATING_UPDATED_EVENT, { detail }));
+}
+
+export function useEpisodeRatings(repoId: string) {
+  const [entry, setEntry] = useState<{
+    repoId: string;
+    ratings: Map<number, number | null>;
+  }>({ repoId, ratings: EMPTY_RATINGS });
+  const datasetId = repoId.startsWith("bp/") ? repoId.slice(3) : "";
+
+  useEffect(() => {
+    if (!datasetId) {
+      setEntry({ repoId, ratings: new Map() });
+      return;
+    }
+    let active = true;
+    let request = 0;
+    const controller = new AbortController();
+    const load = async () => {
+      const current = ++request;
+      try {
+        const response = await fetch(
+          `/api/episode-ratings/${encodeURIComponent(datasetId)}`,
+          { cache: "no-store", signal: controller.signal },
+        );
+        const payload = (await response.json()) as RatingList;
+        if (!response.ok || !active || current !== request) return;
+        const ratings = new Map<number, number | null>();
+        for (const row of payload.ratings || []) {
+          if (Number.isSafeInteger(row.episode) && typeof row.score === "number")
+            ratings.set(row.episode, row.score);
+        }
+        setEntry({ repoId, ratings });
+      } catch {
+        /* Rating badges are optional and must not interrupt review. */
+      }
+    };
+    const updated = (event: Event) => {
+      const detail = (
+        event as CustomEvent<{
+          repoId?: string;
+          episode?: number;
+          score?: number | null;
+        }>
+      ).detail;
+      if (
+        !detail ||
+        detail.repoId !== repoId ||
+        !Number.isSafeInteger(detail.episode)
+      )
+        return;
+      const episode = detail.episode as number;
+      setEntry((previous) => {
+        if (previous.repoId !== repoId) return previous;
+        const ratings = new Map(previous.ratings);
+        if (typeof detail.score === "number") ratings.set(episode, detail.score);
+        else ratings.delete(episode);
+        return { repoId, ratings };
+      });
+    };
+    void load();
+    window.addEventListener(RATING_UPDATED_EVENT, updated);
+    window.addEventListener("focus", load);
+    return () => {
+      active = false;
+      controller.abort();
+      window.removeEventListener(RATING_UPDATED_EVENT, updated);
+      window.removeEventListener("focus", load);
+    };
+  }, [datasetId, repoId]);
+
+  return entry.repoId === repoId ? entry.ratings : EMPTY_RATINGS;
+}
+
+export function EpisodeRatingBadge({ score }: { score?: number | null }) {
+  const rated = typeof score === "number" && Number.isFinite(score);
+  return (
+    <span
+      className={`bp-rating-badge${rated ? " is-rated" : ""}`}
+      title={rated ? `人工评分 ${score} 分（满分 4 分）` : "尚未人工评分"}
+      aria-label={rated ? `人工评分 ${score} 分` : "尚未人工评分"}
+    >
+      {rated ? `${score} 分` : "未评"}
+    </span>
+  );
+}
 
 function RatingEditor({
   repoId,
@@ -84,6 +187,11 @@ function RatingEditor({
       });
       const value = await response.json();
       if (!response.ok) throw new Error(value.detail || "评分未保存，请重试");
+      notifyRatingUpdated({
+        repoId,
+        episode,
+        score: value.rating?.score ?? null,
+      });
       if (alive.current) {
         setData(value);
         setSaved(true);
@@ -102,10 +210,12 @@ function RatingEditor({
       className={`bp-rating-panel${compact ? " compact" : ""}`}
       aria-label={`Episode ${episode} 人工评分`}
     >
-      <div className="bp-rating-identity">
-        <span>Episode {episode} · 编码</span>
-        <EpisodeCode repoId={repoId} episode={episode} />
-      </div>
+      {!compact && (
+        <div className="bp-rating-identity">
+          <span>Episode {episode} · 编码</span>
+          <EpisodeCode repoId={repoId} episode={episode} />
+        </div>
+      )}
       <div className="bp-rating-control">
         <div className="bp-rating-title">
           <strong>人工评分</strong>
@@ -144,8 +254,11 @@ function RatingEditor({
                   : data.rating.score === null
                     ? "未评分"
                     : `已评分 · ${data.rating.score} 分`}
+            {!busy && data?.storage === "server_only" && " · 仅存服务器，未写入 LeRobot"}
+            {!busy && data?.storage === "pending" && " · 同步未完成，请重新提交本集评分"}
+            {!busy && data?.storage === "lerobot" && saved && " · 已写入 LeRobot"}
           </span>
-          {data?.rating.score != null && (
+          {(data?.rating.score != null || data?.storage === "pending") && (
             <button
               type="button"
               disabled={busy}

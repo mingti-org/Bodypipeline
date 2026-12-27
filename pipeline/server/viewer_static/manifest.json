@@ -1,0 +1,18 @@
+{
+  "base": "/_viewer/",
+  "entry": "index.html",
+  "files": {
+    "LICENSE": "c71d239df91726fc519c6eb72d318ec65820627232b2f796219e87dcf35d0ab4",
+    "assets/LineChart-Cn8AGtof.js": "8996a41d93d9fb5c1d04a212009197a497bdb452e9d4f0e27f500a7757c49653",
+    "assets/action-insights-panel-C7_MP0xs.js": "d9352dcd424a53528bcf140139e05703d9bae88523caf05aebf0eb8fb9eb7f6f",
+    "assets/data-recharts-XaqgXXj5.js": "104ba438965298580839c75f4f2f9e73d8d74574033c098582bb5eb9b694f637",
+    "assets/filtering-panel-lTf6XOdk.js": "63fafdb185e521777eab797d6c79cc347f1753682fa998384e58d8499b107f92",
+    "assets/index-B4YnCRAB.js": "df0bdd921dfd3929946ae139b040567293f6ba70dc8b37e5f84be6f787440b78",
+    "assets/index-_1MRqB_u.css": "525cdc3e6d05629eb7b3535a4364e823d1987d03bea44625e42fb074ad7c29a9",
+    "assets/urdf-viewer-K93VgzbX.js": "c26bef1cb0135b81c3c58775eeb40e9cd4faf540bc3e21fabc66f1c28d8b0a36",
+    "favicon.ico": "2b8ad2d33455a8f736fc3a8ebf8f0bdea8848ad4c0db48a2833bd0f9cd775932",
+    "index.html": "16123b7e1702f128a2a6590d8e4c8774411bb240e0800b09e8b5323a666b1a7f"
+  },
+  "upstream": "dc59887796fd41f37040c0df6b10e6f6a30a1854",
+  "upstream_license": "Apache-2.0"
+}

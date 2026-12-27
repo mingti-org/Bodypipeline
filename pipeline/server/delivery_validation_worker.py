@@ -19,6 +19,8 @@ def validate(batch: Path, delivery: dict):
     import pyarrow as pa
     import pyarrow.parquet as pq
 
+    from pipeline.shared.video import video_frame_size
+
     root = batch / "lerobot"
 
     def read_json(name):
@@ -107,12 +109,8 @@ def validate(batch: Path, delivery: dict):
             f"字段形状无效：{key}",
         )
         if feature.get("dtype") == "video":
-            require(
-                key.startswith("observation.images.")
-                and len(shape) == 3
-                and shape[2] == 3,
-                f"需要 RGB 视频：{key}",
-            )
+            require(key.startswith("observation.images."), f"需要 RGB 视频：{key}")
+            video_frame_size(key, feature)
             cameras[key] = feature
         elif feature.get("dtype") in {"float32", "float64", "int64", "int32", "bool"}:
             require(len(shape) == 1, f"数值字段仅支持标量/固定向量：{key}")
@@ -325,7 +323,7 @@ def validate(batch: Path, delivery: dict):
         "存在未索引的视频文件",
     )
     for (path, key), ranges in video_ranges.items():
-        shape = cameras[key]["shape"]
+        height, width = video_frame_size(key, cameras[key])
         ranges.sort()
         cursor = 0.0
         for start, end, _ in ranges:
@@ -343,7 +341,7 @@ def validate(batch: Path, delivery: dict):
                 "需要 H.264 yuv420p 视频",
             )
             require(
-                stream.width == shape[1] and stream.height == shape[0],
+                stream.width == width and stream.height == height,
                 "视频分辨率与 features 不符",
             )
             require(

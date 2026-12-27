@@ -164,21 +164,21 @@ def plan_split(ingest, assignments, *, verify_files=True):
     related_jobs = _related_jobs(ingest.store, selected)
     # Update references through Store.put, so Store implementations can invalidate
     # their indexes. Completed conversion outputs keep their original locations.
-    for kind_dir in sorted(ingest.store.path.iterdir()):
-        if not kind_dir.is_dir() or kind_dir.name == "upload":
+    for kind in ingest.store.kinds():
+        if kind == "upload":
             continue
-        for before in ingest.store.all(kind_dir.name):
+        for before in ingest.store.all(kind):
             related = (
                 related_jobs.get(before.get("id"), (None, set()))[1]
-                if kind_dir.name == "job"
+                if kind == "job"
                 else set()
             )
             touched = selected.intersection(related)
-            if touched and kind_dir.name == "job":
+            if touched and kind == "job":
                 if before.get("state") not in TERMINAL_JOBS:
                     raise DomainError("相关转换任务尚未结束，不能迁移其原始数据")
             after = _replace_paths(before, replacements)
-            if touched and kind_dir.name == "job":
+            if touched and kind == "job":
                 after["source_collection_ids"] = sorted(
                     {
                         by_id[uid]["collection_id"]
@@ -211,7 +211,7 @@ def plan_split(ingest, assignments, *, verify_files=True):
                             )
             if after != before:
                 state_updates.append(
-                    {"kind": kind_dir.name, "before": before, "after": after}
+                    {"kind": kind, "before": before, "after": after}
                 )
     plan = {
         "version": 1,

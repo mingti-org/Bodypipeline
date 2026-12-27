@@ -170,3 +170,62 @@ test("degraded tab never overwrites another tab's newer flags on recovery", () =
   expect([...f.store.flags]).toEqual([3, 4]);
   expect(f.store.error).toContain("其他标签页");
 });
+
+test("applyRemote adopts server flags and ignores older generations or dirty local writes", () => {
+  const f = fixture();
+  f.store.sync(original);
+  expect(
+    f.store.applyRemote({ generation: 0, flags: [5, 1, 5], notice: "" }),
+  ).toBe(true);
+  expect([...f.store.flags]).toEqual([1, 5]);
+  expect(JSON.parse(f.records.get(f.store.key)!).flags).toEqual([1, 5]);
+
+  // Same snapshot returns false (no redundant notify)
+  expect(
+    f.store.applyRemote({ generation: 0, flags: [1, 5], notice: "" }),
+  ).toBe(false);
+
+  // Advance generation, then verify older remote generation is rejected
+  f.store.sync(second);
+  expect(
+    f.store.applyRemote({ generation: 0, flags: [99], notice: "" }),
+  ).toBe(false);
+  expect([...f.store.flags]).not.toContain(99);
+
+  // Dirty degraded store is not overwritten by remote poll
+  f.failWrite(true);
+  mark(f.store, 7);
+  expect(
+    f.store.applyRemote({ generation: 2, flags: [0], notice: "" }),
+  ).toBe(false);
+  expect([...f.store.flags]).toContain(7);
+});
+
+test("updateCriteria and applyRemote sync chart filter criteria and clear resets them", () => {
+  const f = fixture();
+  f.store.sync(original);
+  f.store.updateCriteria((prev) => ({
+    ...prev,
+    histograms: { duration_s: { min: 10, max: 50 } },
+  }));
+  expect(f.store.criteria.histograms?.duration_s).toEqual({ min: 10, max: 50 });
+
+  expect(
+    f.store.applyRemote({
+      generation: 0,
+      flags: [2, 8],
+      criteria: {
+        histograms: { duration_s: { min: 12, max: 40 } },
+        fingerprint: { clusterMode: "2", maxZ: 2.1 },
+      },
+    }),
+  ).toBe(true);
+  expect([...f.store.flags]).toEqual([2, 8]);
+  expect(f.store.criteria.histograms?.duration_s).toEqual({ min: 12, max: 40 });
+  expect(f.store.criteria.fingerprint?.maxZ).toBe(2.1);
+
+  // Clear notice / clear flags also resets criteria
+  f.store.change(() => new Set(), true);
+  expect([...f.store.flags]).toEqual([]);
+  expect(f.store.criteria).toEqual({});
+});

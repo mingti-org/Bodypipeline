@@ -15,6 +15,7 @@ from pathlib import Path
 
 from pipeline.shared.core import DomainError, digest, now
 
+from .delivery_ratings import delivery_lock
 from .delivery_validation import header, inventory, read_json, validate_dataset
 
 log = logging.getLogger("pipeline.server.deliveries")
@@ -40,7 +41,8 @@ class DeliveryScanner:
         return {"requested": True, "enabled": bool(self.settings.delivery_sources)}
 
     def status(self):
-        rows = self.store.all("delivery")
+        rows = self.store.query_records("delivery", limit=500)
+        counts = self.store.count_by("delivery", "state")
         # File inventories and per-episode IDs belong in private state, not polling.
         fields = (
             "id",
@@ -62,12 +64,9 @@ class DeliveryScanner:
             "scan_seconds": self.settings.delivery_scan_seconds,
             "validation_mode": self.settings.delivery_validation_mode,
             "requested": self.requested.is_set(),
-            "sources": self.store.all("delivery_source"),
-            "counts": {
-                state: sum(r["state"] == state for r in rows)
-                for state in {r["state"] for r in rows}
-            },
-            "deliveries": [{k: r[k] for k in fields if k in r} for r in rows[:500]],
+            "sources": self.store.query_records("delivery_source"),
+            "counts": counts,
+            "deliveries": [{k: r[k] for k in fields if k in r} for r in rows],
         }
 
     def _get(self, kind, key):
@@ -128,7 +127,7 @@ class DeliveryScanner:
     def _claims(self, row, data):
         records = [
             r
-            for r in self.store.all("delivery")
+            for r in self.store.query_records("delivery", equals={"claimed": True})
             if r["id"] != row["id"] and r.get("claimed")
         ]
         ids = set(data["episode_ids"])
@@ -169,6 +168,10 @@ class DeliveryScanner:
         return True
 
     def _process(self, batch, source, force=False):
+        with delivery_lock(self.store, batch):
+            return self._process_locked(batch, source, force)
+
+    def _process_locked(self, batch, source, force):
         data = header(batch, source, self.settings)
         invalid_key = digest({"invalid_batch": str(batch)})[:32]
         if self._get("delivery", invalid_key):
@@ -313,7 +316,9 @@ class DeliveryScanner:
             for source in self.settings.delivery_sources:
                 try:
                     # Claims are private scanner state; missing sources never mean deletion.
-                    for record in self.store.all("delivery"):
+                    for record in self.store.query_records(
+                        "delivery", equals={"claimed": True}
+                    ):
                         path = Path(record["batch_path"])
                         if (
                             record.get("claimed")

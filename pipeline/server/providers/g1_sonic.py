@@ -309,6 +309,11 @@ class G1SONICProvider:
             },
         )
 
+    def patched_dataset_paths(
+        self, profile: dict, *, synthetic: bool = False
+    ) -> list[str]:
+        return ["meta/info.json", "meta/modality.json"]
+
     def lineage_metadata(self, profile: dict) -> dict:
         return {
             "provider": self.id,

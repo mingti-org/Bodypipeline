@@ -1,9 +1,15 @@
 import { expect, test } from "bun:test";
 import type { EpisodeScore } from "../pipeline/server/viewer_ui/episode-scores";
 import {
+  availableSources,
+  buildHistogram,
+  metricBounds,
+  metricStats,
+  outsideMetricRange,
   outsideScoreRange,
   scoreValue,
   SCORE_METRICS,
+  UNIVERSAL_QC_METRICS,
 } from "../pipeline/server/viewer_ui/episode-score-filter-model";
 
 function episode(
@@ -107,4 +113,101 @@ test("batch targets cover the full dataset, exclude recycle entries, sort IDs an
   expect(rows).toEqual(original);
   expect([...recycle]).toEqual([141, 145, 149]);
   expect(outsideScoreRange([], "overall_score", 20, 100, recycle)).toEqual([]);
+});
+
+test("universal QC metrics compute bounds, histogram, stats, and source-scoped threshold filtering", () => {
+  const rows = [
+    episode(0, 80, {
+      source_tag: "collector_A",
+      duration_s: 15.0,
+      reused_output_frames: 0,
+      fingerprint_zscore: 0.6,
+      key_jitter_peak: 0.012,
+    }),
+    episode(1, 85, {
+      source_tag: "collector_A",
+      duration_s: 38.0,
+      reused_output_frames: 2,
+      fingerprint_zscore: 0.9,
+      key_jitter_peak: 0.015,
+    }),
+    episode(2, 70, {
+      source_tag: "collector_B",
+      duration_s: 62.0,
+      reused_output_frames: 45,
+      fingerprint_zscore: 3.4,
+      key_jitter_peak: 0.052,
+    }),
+  ];
+
+  expect(UNIVERSAL_QC_METRICS.length).toBeGreaterThanOrEqual(9);
+  expect(availableSources(rows)).toEqual(["collector_A", "collector_B"]);
+
+  const durBounds = metricBounds(rows, "duration_s", excluded);
+  expect(durBounds.min).toBe(15.0);
+  expect(durBounds.max).toBe(62.0);
+  expect(durBounds.count).toBe(3);
+
+  const stats = metricStats(rows, "duration_s", excluded);
+  expect(stats?.median).toBe(38.0);
+
+  // Filter duration outside [20, 55] -> flags ep 0 and ep 2
+  expect(outsideMetricRange(rows, "duration_s", 20, 55, excluded)).toEqual([
+    0, 2,
+  ]);
+  // Filter scoped to collector_B only -> flags ep 2 only
+  expect(
+    outsideMetricRange(rows, "duration_s", 20, 55, excluded, "collector_B"),
+  ).toEqual([2]);
+  // Filter reused_output_frames <= 10 -> flags ep 2
+  expect(
+    outsideMetricRange(rows, "reused_output_frames", 0, 10, excluded),
+  ).toEqual([2]);
+  // Filter key_jitter_peak <= 0.03 -> flags ep 2
+  expect(
+    outsideMetricRange(rows, "key_jitter_peak", 0, 0.03, excluded),
+  ).toEqual([2]);
+
+  const bins = buildHistogram(rows, "duration_s", durBounds, 20, 55, excluded, 6);
+  expect(bins.reduce((s, b) => s + b.keptCount, 0)).toBe(1);
+  expect(bins.reduce((s, b) => s + b.droppedCount, 0)).toBe(2);
+});
+
+test("camera_reused_frames and camera_max_sensor_skew_ms filter per-sensor metrics accurately", () => {
+  const rows = [
+    episode(0, 72, {
+      reused_output_frames: 0,
+      camera_reused_frames: 1,
+      camera_max_sensor_skew_ms: 15.2,
+      arm_max_sensor_skew_ms: 68.0,
+      p95_sensor_skew_ms: 12.1,
+    }),
+    episode(1, 70, {
+      reused_output_frames: 0,
+      camera_reused_frames: 17,
+      camera_max_sensor_skew_ms: 33.4,
+      arm_max_sensor_skew_ms: 45.0,
+      p95_sensor_skew_ms: 9.2,
+    }),
+    episode(2, 68, {
+      reused_output_frames: 4,
+      camera_reused_frames: 6,
+      camera_max_sensor_skew_ms: 82.5,
+      arm_max_sensor_skew_ms: 145.0,
+      p95_sensor_skew_ms: 42.0,
+    }),
+  ];
+
+  expect(
+    outsideMetricRange(rows, "camera_reused_frames", 0, 10, excluded),
+  ).toEqual([1]);
+  expect(
+    outsideMetricRange(rows, "camera_max_sensor_skew_ms", 0, 50, excluded),
+  ).toEqual([2]);
+  expect(
+    outsideMetricRange(rows, "p95_sensor_skew_ms", 0, 35, excluded),
+  ).toEqual([2]);
+  expect(
+    outsideMetricRange(rows, "arm_max_sensor_skew_ms", 0, 120, excluded),
+  ).toEqual([2]);
 });

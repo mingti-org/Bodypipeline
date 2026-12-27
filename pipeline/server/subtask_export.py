@@ -35,6 +35,7 @@ from .merges import source_snapshot
 from .recycle import dataset_lock
 from .storage import ROBOT_LAYOUT, data_directory, share_data_tree, storage_path
 from .task_annotations import TaskDocument, validate_document
+from .viewer_data import PreviewRegistry
 
 # A frame no annotated step covers keeps -1.  It is never filled with an
 # invented "idle" step and never with the episode's overall task.
@@ -505,6 +506,13 @@ class SubtaskExportRunner:
         }
 
     def listing(self, aid: str) -> list[dict]:
+        matches = {}
+        for field in ("annotation_id", "source_annotation_id"):
+            for row in self.store.query_records(
+                "job",
+                equals={"operation": "subtask_export", field: aid},
+            ):
+                matches[row["id"]] = row
         rows = [
             {
                 key: row.get(key)
@@ -523,12 +531,7 @@ class SubtaskExportRunner:
                     "subtask_report",
                 )
             }
-            for row in self.store.all("job")
-            if row.get("operation") == "subtask_export"
-            and (
-                row.get("annotation_id") == aid
-                or row.get("source_annotation_id") == aid
-            )
+            for row in matches.values()
         ]
         rows.sort(key=lambda row: float(row.get("created_at") or 0), reverse=True)
         return rows
@@ -587,9 +590,14 @@ class SubtaskExportRunner:
                     ),
                 }
             )
-            for existing in self.store.all("job"):
-                if existing.get("key") == key and existing["state"] not in DEDUP_STATES:
-                    return existing
+            existing = self.store.query_records(
+                "job",
+                equals={"key": key},
+                exclude_states=DEDUP_STATES,
+                limit=1,
+            )
+            if existing:
+                return existing[0]
             with ExitStack() as locks:
                 locks.enter_context(dataset_lock(self.store, self._key(source)))
                 snapshot = source_snapshot(source)
@@ -679,12 +687,14 @@ class SubtaskExportRunner:
                         "submitted_by": metadata["submitted_as"],
                     }
                 )
-                for existing in self.store.all("job"):
-                    if (
-                        existing.get("key") == key
-                        and existing["state"] not in DEDUP_STATES
-                    ):
-                        return existing
+                existing = self.store.query_records(
+                    "job",
+                    equals={"key": key},
+                    exclude_states=DEDUP_STATES,
+                    limit=1,
+                )
+                if existing:
+                    return existing[0]
                 job = {
                     "id": str(uuid.uuid4()),
                     "key": key,
@@ -754,12 +764,14 @@ class SubtaskExportRunner:
                 key = "annotation-subset:" + digest(
                     {"source": str(source), "plan": plan["digest"], "name": output_name}
                 )
-                for existing in self.store.all("job"):
-                    if (
-                        existing.get("key") == key
-                        and existing["state"] not in DEDUP_STATES
-                    ):
-                        return existing
+                existing = self.store.query_records(
+                    "job",
+                    equals={"key": key},
+                    exclude_states=DEDUP_STATES,
+                    limit=1,
+                )
+                if existing:
+                    return existing[0]
                 job = {
                     "id": str(uuid.uuid4()),
                     "key": key,
@@ -976,6 +988,10 @@ class SubtaskExportRunner:
                     subtask_report=result,
                     finished_at=now(),
                 )
+                if job.get("source_kind") == "lerobot_annotation_subset":
+                    PreviewRegistry(
+                        self.store, self.settings.viewer_ttl
+                    ).register(job["id"], destination)
         except InterruptedError as exc:
             save(
                 job,

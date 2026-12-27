@@ -224,7 +224,7 @@ def test_existing_source_annotations_remain_authoritative(review_app):
     assert client.get(BASE + "/episodes/0").json()["document"] == head["document"]
 
 
-def test_ready_export_registers_its_viewer_link(review_app):
+def test_ready_export_reads_registered_viewer_link_without_side_effects(review_app):
     client = client_for(review_app)
     store = review_app.state.runner.store
     source = store.get("job", "source")
@@ -242,13 +242,17 @@ def test_ready_export_registers_its_viewer_link(review_app):
     response = client.get(BASE + "/exports/preview-export")
     assert response.status_code == 200, response.text
     settings = review_app.state.runner.settings
+    assert "viewer_url" not in response.json()
+    registry = review_app.state.annotation_workbench.legacy.registry
+    assert registry.lookup("bp/preview-export") is None
+    registry.register("preview-export", Path(source["dataset_path"]))
+    response = client.get(BASE + "/exports/preview-export")
+    assert response.status_code == 200, response.text
     assert (
         response.json()["viewer_url"]
         == settings.viewer_origin + "/bp/preview-export/episode_0?tab=annotations"
     )
-    registered = review_app.state.annotation_workbench.legacy.registry.lookup(
-        "bp/preview-export"
-    )
+    registered = registry.lookup("bp/preview-export")
     assert registered["dataset_path"] == source["dataset_path"]
 
 

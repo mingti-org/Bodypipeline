@@ -22,6 +22,11 @@ def score_dataset(root: Path) -> dict:
     from lerobot_doctor import score as doctor
     from letools.external import upstream_project
 
+    if __package__:
+        from .universal_qc import analyze_dataset
+    else:
+        from universal_qc import analyze_dataset
+
     if upstream_project("lerobot-doctor")["commit"] != DOCTOR_COMMIT:
         raise ValueError("Doctor 版本已变化，需要重新验证评分适配")
     info = json.loads((root / "meta/info.json").read_text())
@@ -140,11 +145,23 @@ def score_dataset(root: Path) -> dict:
                 row["reasons"].append(
                     "原算法建议复查：总分低于 30 或显著低于数据集均值"
                 )
+    parts.clear()
+    eligible.clear()
+    frames.clear()
+    summary = analyze_dataset(root)
+    metrics = summary.pop("episodes")
+    summary["has_episode_shards"] = (root / "meta/episodes").is_dir()
+    fps = info.get("fps")
+    for row in rows:
+        row.update(metrics.get(row["episode_index"], {}))
+        if row.get("duration_s") is None and row["frames"] and isinstance(fps, (int, float)) and fps > 0:
+            row["duration_s"] = row["frames"] / fps
     values = [r["overall_score"] for r in rows if r["status"] == "SCORED"]
     return {
         "algorithm": "lerobot-doctor.score",
         "doctor_commit": DOCTOR_COMMIT,
-        "adapter": "vector-shards-v1",
+        "adapter": "vector-shards-uqc-v1",
+        "universal_qc": summary,
         "total_episodes": total,
         "scored_episodes": len(values),
         "total_frames": observed_frames,

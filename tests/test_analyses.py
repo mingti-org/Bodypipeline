@@ -137,6 +137,38 @@ def test_spend_accumulates_across_runs(runner):
     assert budget["available_usd"] == 0.5
 
 
+def test_daily_spend_excludes_previous_days(runner):
+    service, store, _ = runner
+    now = time.time()
+    store.put(
+        "analysis",
+        "old",
+        {
+            "id": "old",
+            "job_id": "other",
+            "state": "COMPLETED",
+            "cost_usd": 30.0,
+            "created_at": now - 2 * 86400,
+            "finished_at": now - 2 * 86400,
+        },
+    )
+    store.put(
+        "analysis",
+        "recent",
+        {
+            "id": "recent",
+            "job_id": "other",
+            "state": "COMPLETED",
+            "cost_usd": 1.5,
+            "created_at": now,
+            "finished_at": now,
+        },
+    )
+    budget = service.budget("job-1", 2, "full")
+    assert budget["daily_used_usd"] == 1.5
+    assert budget["available_usd"] == 2.0
+
+
 def test_full_mode_refuses_without_budget(runner):
     service, store, _ = runner
     store.put(

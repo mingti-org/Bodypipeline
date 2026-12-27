@@ -1,6 +1,10 @@
 "use client";
 
-import { EpisodeCode } from "./episode-rating";
+import {
+  EpisodeCode,
+  EpisodeRatingBadge,
+  useEpisodeRatings,
+} from "./episode-rating";
 import React, {
   createContext,
   useContext,
@@ -52,6 +56,7 @@ export function AnnotationEpisodeNavigation({
   renderActions: (episode: number) => React.ReactNode;
 }) {
   const store = useAnnotationNavigation();
+  const ratings = useEpisodeRatings(repoId);
   if (!store) throw new Error("Annotation navigation provider is missing");
   const state = useSyncExternalStore(
     store.subscribe,
@@ -287,9 +292,12 @@ export function AnnotationEpisodeNavigation({
                 </small>
               )}
             </button>
-            <div className="annotation-nav-row-tools">
-              <EpisodeScoreBadge score={scores.get(row.episode)} />
-              {renderActions(row.episode)}
+            <div className="pipeline-episode-row-side">
+              <EpisodeRatingBadge score={ratings.get(row.episode)} />
+              <div className="annotation-nav-row-tools pipeline-episode-row-actions">
+                <EpisodeScoreBadge score={scores.get(row.episode)} />
+                {renderActions(row.episode)}
+              </div>
             </div>
           </li>
         ))}

@@ -20,7 +20,7 @@ from .annotation_workbench import (
 )
 from .merges import source_snapshot
 from .viewer_data import serve_dataset_file
-from .viewer_gateway import public_viewer_origin
+from .viewer_gateway import builtin_enabled, public_viewer_origin
 
 
 def mount_workbench(app, settings, store, runner=None, annotations=None):
@@ -117,13 +117,13 @@ def mount_workbench(app, settings, store, runner=None, annotations=None):
         )
 
     @app.get("/api/annotation-workbench/{dataset}/media/{relative:path}")
-    def video(
+    async def video(
         dataset: str, relative: str, request: Request, signature: str | None = None
     ):
         _, path, _ = workbench.legacy.resolve(dataset)
         if signature is not None and source_snapshot(path)["signature"] != signature:
             raise DomainError("来源已变化，停止使用旧视频定位", 409)
-        return serve_dataset_file(
+        return await serve_dataset_file(
             request, workbench.legacy.registry, f"bp/{dataset}/resolve/main/{relative}"
         )
 
@@ -171,8 +171,21 @@ def mount_workbench(app, settings, store, runner=None, annotations=None):
     def datasets():
         from .datasets import DATA_READY_STATES, dataset_for_job
 
+        jobs = store.query_records(
+            "job", states=DATA_READY_STATES, with_ids=True
+        )
+        seen = {job["id"] for job in jobs}
+        for job in store.query_records(
+            "job", equals={"dataset_ready": True}, with_ids=True
+        ):
+            if job["id"] not in seen:
+                jobs.append(job)
+                seen.add(job["id"])
+        jobs.sort(
+            key=lambda row: (row.get("created_at", 0), row["id"]), reverse=True
+        )
         result = []
-        for job in store.all("job"):
+        for job in jobs:
             if job.get("state") not in DATA_READY_STATES and not job.get(
                 "dataset_ready"
             ):
@@ -181,7 +194,6 @@ def mount_workbench(app, settings, store, runner=None, annotations=None):
                 path = dataset_for_job(settings, job)
                 if not (path / "meta/info.json").is_file():
                     continue
-                workbench.legacy.registry.register(job["id"], path)
                 result.append(
                     {"id": job["id"], "name": job.get("dataset_name") or job["id"]}
                 )
@@ -247,11 +259,13 @@ def mount_workbench(app, settings, store, runner=None, annotations=None):
         source = bundle.get("source") or {}
         if source.get("dataset") != dataset:
             raise DomainError("标注包来源数据集身份不同，禁止套用", 409)
+        key, _, _ = workbench.legacy.resolve(dataset)
         prepared = []
         for entry in bundle.get("episodes", []):
             ep = entry.get("source_episode", entry.get("episode"))
             if type(ep) is not int:
                 raise DomainError("标注包 Episode 身份无效", 422)
+            workbench.legacy.resolver.assert_episode_writable(key, ep)
             head = workbench.episode(dataset, ep)
             if head["source_signature"] != source.get("signature") or head[
                 "frames"
@@ -317,22 +331,23 @@ def mount_workbench(app, settings, store, runner=None, annotations=None):
             )
         }
         if job.get("state") == "CONVERTED":
-            from .datasets import dataset_for_job
+            row = workbench.legacy.registry.lookup(f"bp/{export_id}")
+            if row is not None:
+                result["viewer_url"] = (
+                    public_viewer_origin(settings)
+                    + row["page_path"]
+                    + "?tab=annotations"
+                )
+                from urllib.parse import urlencode
 
-            row = workbench.legacy.registry.register(
-                export_id, dataset_for_job(settings, job)
-            )
-            result["viewer_url"] = (
-                public_viewer_origin(settings)
-                + row["page_path"]
-                + "?tab=annotations"
-            )
-            from urllib.parse import urlencode
-
-            result["data_url"] = (
-                settings.server_url.rstrip("/")
-                + "/?"
-                + urlencode({"dataset": export_id})
-                + "#results"
-            )
+                result["data_url"] = (
+                    (
+                        ""
+                        if builtin_enabled(settings)
+                        else settings.server_url.rstrip("/")
+                    )
+                    + "/?"
+                    + urlencode({"dataset": export_id})
+                    + "#results"
+                )
         return result

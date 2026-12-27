@@ -38,20 +38,40 @@ from .storage import (
     storage_path,
 )
 
+PRIVATE_UPLOAD_FIELDS = frozenset({"image_validation_v1"})
+
+
+def public_upload(row: dict) -> dict:
+    """Copy a stored upload row without server-private validation evidence."""
+
+    return {key: value for key, value in row.items() if key not in PRIVATE_UPLOAD_FIELDS}
+
 
 class IngestService:
-    def __init__(self, settings):
+    def __init__(self, settings, *, store=None):
         self.settings = settings
-        self.store = Store(settings.root / "state", legacy_name="server.sqlite")
+        self.store = store or Store(
+            settings.root / "state",
+            legacy_name="server.sqlite",
+            read_only=settings.read_only,
+        )
         self.lock = threading.RLock()
         self.upload_locks = {}
         self.upload_locks_guard = threading.Lock()
         self.catalog = RuntimeCatalog(settings)
-        for name in ("incoming", "raw", "work", "reports"):
-            (settings.root / name).mkdir(parents=True, exist_ok=True)
+        if settings.read_only:
+            if not settings.root.is_dir():
+                raise DomainError(f"只读状态目录不存在：{settings.root}", 503)
+        else:
+            for name in ("incoming", "raw", "work", "reports"):
+                (settings.root / name).mkdir(parents=True, exist_ok=True)
         if settings.data_root is not None and not settings.data_root.is_dir():
             raise DomainError("数据根目录不存在，请先创建并挂载 data_root", 503)
         self._manifest_cache = {}
+
+    def _ensure_writable(self):
+        if self.settings.read_only:
+            raise DomainError("只读验证角色禁止修改采集状态", 403)
 
     @contextmanager
     def _upload_lock(self, uid):
@@ -61,6 +81,40 @@ class IngestService:
             lock = self.upload_locks.setdefault(uid, threading.RLock())
         with lock:
             yield
+
+    def _put_upload(self, uid, row, manifest=None):
+        if manifest is not None and getattr(
+            self.store, "supports_upload_domain", False
+        ):
+            self.store.put("upload", uid, row, manifest=manifest)
+        else:
+            self.store.put("upload", uid, row)
+
+    def _record_progress(
+        self,
+        uid,
+        file_index,
+        received_bytes,
+        *,
+        chunk_sha256=None,
+        chunk_delta=1,
+        manifest_files=None,
+    ):
+        recorder = getattr(self.store, "record_upload_progress", None)
+        if recorder is not None:
+            recorder(
+                uid,
+                file_index,
+                received_bytes,
+                chunk_sha256=chunk_sha256,
+                chunk_delta=chunk_delta,
+                manifest_files=manifest_files,
+            )
+
+    def _reset_progress(self, uid, file_index, manifest_files=None):
+        reset = getattr(self.store, "reset_upload_progress", None)
+        if reset is not None:
+            reset(uid, file_index, manifest_files=manifest_files)
 
     def validate_manifest(
         self,
@@ -140,6 +194,7 @@ class IngestService:
     def create(
         self, m, target, prefix, identity=None, runtime: RobotRuntime | None = None
     ):
+        self._ensure_writable()
         total = self.validate_manifest(m, identity, runtime=runtime)
         safe_relative(prefix, True)
         if identity and target not in identity.get(
@@ -178,8 +233,9 @@ class IngestService:
                 return row
             reserved = sum(
                 r["total_bytes"]
-                for r in self.store.all("upload")
-                if r["state"] in {"UPLOADING", "COMMITTING"}
+                for r in self.store.query_records(
+                    "upload", states={"UPLOADING", "COMMITTING"}
+                )
             )
             storage = {"robot_type": robot_type(m["profile"].get("robot_type"))}
             if runtime is not None:
@@ -219,7 +275,7 @@ class IngestService:
                 "instruction": m["instruction"],
                 "capture_mode": m["capture_mode"],
             }
-            self.store.put("upload", key, row)
+            self._put_upload(key, row, manifest=m)
             return row
 
     def register_import(
@@ -231,6 +287,7 @@ class IngestService:
         source tree. An upstream HDF5 episode has no manifest on disk, and the
         import must not write anything into the imported directory.
         """
+        self._ensure_writable()
         total = self.validate_manifest(
             manifest, enforce_identity=False, runtime=runtime
         )
@@ -287,7 +344,7 @@ class IngestService:
                 "instruction": manifest["instruction"],
                 "capture_mode": manifest["capture_mode"],
             }
-            self.store.put("upload", key, row)
+            self._put_upload(key, row, manifest=manifest)
             return row
 
     def final_dir(self, row):
@@ -299,11 +356,20 @@ class IngestService:
 
     def root(self, row):
         final = self.final_dir(row)
-        return (
-            final
-            if final.exists()
-            else storage_path(self.settings, row, "incoming", row["id"])
-        )
+        if final.exists():
+            return final
+        raw_path = row.get("raw_path")
+        if isinstance(raw_path, str) and raw_path:
+            recorded = Path(raw_path)
+            if recorded.name == "data":
+                recorded_root = recorded.parent
+                if (
+                    recorded_root.is_dir()
+                    and not recorded_root.is_symlink()
+                    and (recorded_root / "manifest.json").is_file()
+                ):
+                    return recorded_root
+        return storage_path(self.settings, row, "incoming", row["id"])
 
     def manifest(self, row, fresh=False):
         key = row["manifest_hash"]
@@ -338,7 +404,15 @@ class IngestService:
             if row["state"] in {"DELETING", "DELETE_FAILED", "DELETED"}:
                 raise DomainError("原始采集已删除或正在删除", 410)
             root = self.root(row) / "data"
-            metadata = stored_collection_metadata(self.manifest(row), row)
+            manifest = self.manifest(row)
+            metadata = stored_collection_metadata(manifest, row)
+            offsets = []
+            for spec in manifest["files"]:
+                path = confined(root, spec["path"])
+                offsets.append(path.stat().st_size if path.exists() else 0)
+            reconciler = getattr(self.store, "reconcile_upload_progress", None)
+            if reconciler is not None:
+                reconciler(uid, offsets, manifest_files=manifest["files"])
             return {
                 "id": uid,
                 "state": row["state"],
@@ -347,15 +421,11 @@ class IngestService:
                 "session_id": row["session_id"],
                 "chunk_bytes": self.settings.chunk_bytes,
                 **({"raw_path": row["raw_path"]} if row.get("raw_path") else {}),
-                "offsets": [
-                    confined(root, f["path"]).stat().st_size
-                    if confined(root, f["path"]).exists()
-                    else 0
-                    for f in self.manifest(row)["files"]
-                ],
+                "offsets": offsets,
             }
 
     def chunk(self, uid, file_index, offset, expected_hash, data):
+        self._ensure_writable()
         with self._upload_lock(uid):
             row = self.store.get("upload", uid)
             if row["state"] != "UPLOADING":
@@ -385,6 +455,14 @@ class IngestService:
                     f.seek(offset)
                     if f.read(len(data)) != data:
                         raise DomainError("重复分块内容不一致")
+                self._record_progress(
+                    uid,
+                    file_index,
+                    size,
+                    chunk_sha256=expected_hash,
+                    chunk_delta=0,
+                    manifest_files=files,
+                )
                 return {"offset": size}
             if offset != size:
                 raise DomainError("分块位置不匹配，请查询服务端进度")
@@ -400,9 +478,19 @@ class IngestService:
             share_data_path(p)
             # A crash during an append may leave a partial chunk. Resume uses exact byte offset;
             # final SHA-256 verification protects against torn/corrupt persisted data.
-            return {"offset": p.stat().st_size}
+            new_size = p.stat().st_size
+            self._record_progress(
+                uid,
+                file_index,
+                new_size,
+                chunk_sha256=expected_hash,
+                chunk_delta=1,
+                manifest_files=files,
+            )
+            return {"offset": new_size}
 
     def reset_file(self, uid, index):
+        self._ensure_writable()
         with self._upload_lock(uid):
             row = self.store.get("upload", uid)
             if row["state"] != "UPLOADING":
@@ -414,9 +502,11 @@ class IngestService:
             if p.exists():
                 p.unlink()
                 fsync_dir(p.parent)
+            self._reset_progress(uid, index, manifest_files=files)
             return {"offset": 0}
 
     def complete(self, uid):
+        self._ensure_writable()
         with self._upload_lock(uid):
             row = self.store.get("upload", uid)
             if row["state"] in {"DELETING", "DELETE_FAILED", "DELETED"}:
@@ -425,8 +515,6 @@ class IngestService:
                 return row
             root = self.root(row)
             manifest = self.manifest(row, fresh=True)
-            if digest(manifest) != row["manifest_hash"]:
-                raise DomainError("Manifest 已被修改", 422)
             for i, f in enumerate(manifest["files"]):
                 p = confined(root / "data", f["path"])
                 if (
@@ -435,13 +523,17 @@ class IngestService:
                     or file_hash(p) != f["sha256"]
                 ):
                     raise DomainError(f"文件不完整或摘要不符：file_index={i}", 422)
+            evidence = None
+            validation_runtime = None
             if row.get("runtime_id"):
-                runtime = self.catalog.get(row["runtime_id"])
+                validation_runtime = self.catalog.get(row["runtime_id"])
                 validate = getattr(
-                    self.catalog.provider(runtime), "validate_upload", None
+                    self.catalog.provider(validation_runtime), "validate_upload", None
                 )
                 if validate is not None:
-                    validate(root / "data", manifest, runtime.profile)
+                    evidence = validate(
+                        root / "data", manifest, validation_runtime.profile
+                    )
             for d in sorted(
                 (p for p in root.rglob("*") if p.is_dir()),
                 key=lambda p: len(p.parts),
@@ -450,7 +542,8 @@ class IngestService:
                 fsync_dir(d)
             fsync_dir(root)
             row["state"] = "COMMITTING"
-            self.store.put("upload", uid, row)
+            row.pop("image_validation_v1", None)
+            self._put_upload(uid, row, manifest=manifest)
             final = self.final_dir(row)
             data_directory(
                 self.settings,
@@ -466,10 +559,28 @@ class IngestService:
             row.update(
                 state="COMMITTED", committed_at=now(), raw_path=str(final / "data")
             )
-            self.store.put("upload", uid, row)
+            if isinstance(evidence, dict) and validation_runtime is not None:
+                row["image_validation_v1"] = {
+                    **evidence,
+                    "version": 1,
+                    "upload_id": uid,
+                    "manifest_hash": row["manifest_hash"],
+                    "files": [
+                        {
+                            "path": spec["path"],
+                            "size_bytes": spec["size_bytes"],
+                            "sha256": spec["sha256"],
+                        }
+                        for spec in manifest["files"]
+                    ],
+                    "provider": validation_runtime.provider,
+                    "capture_profile_hash": manifest["profile_hash"],
+                    "runtime_profile_hash": validation_runtime.profile_hash,
+                }
+            self._put_upload(uid, row, manifest=manifest)
             return row
 
     def reconcile(self):
-        for row in self.store.all("upload"):
-            if row["state"] == "COMMITTING":
-                self.complete(row["id"])
+        self._ensure_writable()
+        for row in self.store.query_records("upload", states={"COMMITTING"}):
+            self.complete(row["id"])

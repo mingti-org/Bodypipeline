@@ -5,6 +5,7 @@ from pathlib import Path
 
 MARKER = "// bodypipeline: browser task annotation studio v1"
 PLAYER_MARKER = "// bodypipeline: precise annotation video seeks v1"
+EPISODE_PLAYER_MARKER = "// bodypipeline: episode-scoped camera sync v2"
 
 
 def patch_task_review(source: Path):
@@ -143,6 +144,8 @@ def patch_annotation_player(source: Path):
     """User seeks must be frame-precise and cannot loop a paused preview."""
     path = source / "src/components/simple-videos-player.tsx"
     text = path.read_text()
+    if EPISODE_PLAYER_MARKER in text:
+        return
     time_binding = "  const { currentTime, seek, externalSeekVersion, isPlaying, setIsPlaying } =\n    useTime();"
     duration_binding = time_binding + "\n  const { setDuration } = useTime();"
     if PLAYER_MARKER in text:

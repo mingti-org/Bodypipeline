@@ -192,3 +192,96 @@ def test_recycle_preserves_shared_access_for_new_metadata(tmp_path, monkeypatch)
         assert_shared_tree(root)
         assert mode(root / MARKER) == 0o666
         assert mode(store.path / "recycle/shared.json") == 0o600
+
+
+def test_share_patched_metadata_only_touches_declared_paths(tmp_path):
+    class Declared:
+        def patched_dataset_paths(self, profile, *, synthetic=False):
+            return [] if synthetic else ["meta/info.json"]
+
+    class Undeclared:
+        pass
+
+    with private_umask():
+        dataset = tmp_path / "dataset"
+        (dataset / "meta").mkdir(parents=True)
+        (dataset / "data").mkdir()
+        info = dataset / "meta/info.json"
+        info.write_text("{}")
+        other = dataset / "data/episode.parquet"
+        other.write_bytes(b"rows")
+        JobRunner._share_patched_metadata(
+            None, Declared(), dataset, {}, synthetic=False
+        )
+        assert mode(info) == 0o666
+        assert mode(other) == 0o600
+        assert mode(dataset) == 0o700
+
+        info.unlink()
+        info.write_text("{}")
+        assert mode(info) == 0o600
+        JobRunner._share_patched_metadata(
+            None, Declared(), dataset, {}, synthetic=True
+        )
+        assert mode(info) == 0o600
+        assert mode(other) == 0o600
+
+        JobRunner._share_patched_metadata(
+            None, Undeclared(), dataset, {}, synthetic=False
+        )
+        assert_shared_tree(dataset)
+
+
+def test_share_work_root_only_shares_root_files(tmp_path):
+    with private_umask():
+        work = tmp_path / "work"
+        work.mkdir()
+        root_file = work / "convert.json"
+        root_file.write_text("{}")
+        nested_file = work / "dataset/meta/info.json"
+        nested_file.parent.mkdir(parents=True)
+        nested_file.write_text("{}")
+        private = tmp_path / "private.txt"
+        private.write_text("secret")
+        link = work / "link.txt"
+        link.symlink_to(private)
+
+        JobRunner._share_work_root(work)
+        assert mode(work) == 0o777
+        assert mode(root_file) == 0o666
+        assert mode(nested_file.parent) == 0o700
+        assert mode(nested_file) == 0o600
+        assert mode(private) == 0o600
+
+        doctor_report = work / "doctor.json"
+        doctor_report.write_text("{}")
+        JobRunner._share_work_root(work)
+        assert mode(doctor_report) == 0o666
+        assert mode(nested_file) == 0o600
+        assert mode(private) == 0o600
+
+
+def test_share_work_inputs_leaves_dataset_tree_alone(tmp_path):
+    with private_umask():
+        work = tmp_path / "work"
+        work.mkdir()
+        (work / "aligned").mkdir()
+        aligned_file = work / "aligned/episode0.hdf5"
+        aligned_file.write_bytes(b"aligned")
+        (work / "sources").mkdir()
+        source_file = work / "sources/0/manifest.json"
+        source_file.parent.mkdir()
+        source_file.write_text("{}")
+        dataset_file = work / "dataset/data/rows.parquet"
+        dataset_file.parent.mkdir(parents=True)
+        dataset_file.write_bytes(b"rows")
+        root_file = work / "episode-selection.json"
+        root_file.write_text("{}")
+
+        JobRunner._share_work_inputs(None, work)
+        assert mode(work) == 0o777
+        assert mode(aligned_file) == 0o666
+        assert mode(source_file) == 0o666
+        assert mode(root_file) == 0o666
+        assert mode(dataset_file.parent) == 0o700
+        assert mode(dataset_file) == 0o600

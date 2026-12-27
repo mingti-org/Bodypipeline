@@ -155,17 +155,21 @@ class ImportService:
                 f"LeRobot robot_type={detected!r} 与 Runtime {runtime.id!r} 不匹配", 400
             )
         name = dataset_name(path.name)
+        identity = {
+            "kind": "lerobot-import",
+            "path": str(path),
+            "version": version,
+            "robot_type": detected,
+            "total_episodes": total_episodes,
+            "total_frames": total_frames,
+        }
         key = digest(
             {
-                "kind": "lerobot-import",
-                "path": str(path),
-                "version": version,
+                **identity,
                 "runtime_id": runtime.id if runtime else None,
-                "robot_type": detected,
-                "total_episodes": total_episodes,
-                "total_frames": total_frames,
             }
         )[:32]
+        legacy_key = digest({**identity, "runtime_id": None})[:32]
         if delivery is not None:
             name = dataset_name(delivery["dataset_id"])
             key = digest({"kind": "lerobot-delivery", "delivery_id": delivery["delivery_id"]})[:32]
@@ -179,6 +183,38 @@ class ImportService:
                 if row["state"] in {"DELETING", "DELETE_FAILED", "DELETED"}:
                     raise DomainError("该数据集已删除或正在删除", 409)
                 return self._lerobot_response(row)
+            if delivery is None and runtime is not None and legacy_key != key:
+                # A dataset imported before its Runtime existed keeps the same
+                # job ID: binding fills in the trusted Runtime exactly once.
+                try:
+                    legacy = self.store.get("job", legacy_key)
+                except DomainError as exc:
+                    if exc.code != 404:
+                        raise
+                else:
+                    if legacy["state"] in {"DELETING", "DELETE_FAILED", "DELETED"}:
+                        raise DomainError("该数据集已删除或正在删除", 409)
+                    existing_runtime = legacy.get("runtime_id")
+                    if existing_runtime and existing_runtime != runtime.id:
+                        raise DomainError(
+                            f"该数据集已绑定其他 Runtime：{existing_runtime!r}",
+                            409,
+                        )
+                    if (
+                        legacy.get("dataset_path") == str(path)
+                        and legacy.get("robot_type") == detected
+                        and legacy.get("target_format") == version
+                        and legacy.get("episode_count") == total_episodes
+                        and legacy.get("frame_count") == total_frames
+                    ):
+                        legacy.update(
+                            runtime_id=runtime.id,
+                            provider=runtime.provider,
+                            profile_hash=runtime.profile_hash,
+                            updated_at=now(),
+                        )
+                        self.store.put("job", legacy_key, legacy)
+                        return self._lerobot_response(legacy)
             row = {
                 "id": key,
                 "key": "import:" + key,
@@ -199,7 +235,11 @@ class ImportService:
                 "dataset_available": True,
                 "robot_type": detected,
                 **(
-                    {"runtime_id": runtime.id, "provider": runtime.provider}
+                    {
+                        "runtime_id": runtime.id,
+                        "provider": runtime.provider,
+                        "profile_hash": runtime.profile_hash,
+                    }
                     if runtime is not None
                     else {}
                 ),

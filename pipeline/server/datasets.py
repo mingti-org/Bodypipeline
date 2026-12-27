@@ -33,7 +33,12 @@ def require_mutable_dataset(settings, path, job=None, *, store=None, jobs=None):
         for s in settings.delivery_sources
     )
     if not protected and (store is not None or jobs is not None):
-        for row in jobs if jobs is not None else store.all("job"):
+        immutable = (
+            jobs
+            if jobs is not None
+            else store.query_records("job", equals={"immutable_delivery": True})
+        )
+        for row in immutable:
             if row.get("immutable_delivery") and row.get("dataset_path"):
                 source = Path(row["dataset_path"]).resolve()
                 if resolved == source or resolved.is_relative_to(source) or source.is_relative_to(resolved):

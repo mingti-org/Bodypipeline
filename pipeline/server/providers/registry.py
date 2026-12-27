@@ -5,13 +5,14 @@ from __future__ import annotations
 from pipeline.shared.core import DomainError
 from pipeline.shared.runtime import RobotRuntime
 
-from ..conversion_options import provider_capabilities
+from ..conversion_options import provider_capabilities, provider_service_capabilities
 from .agilex import AgileXProvider
 from .aloha_hdf5 import AlohaHDF5Provider
 from .arx_direct_teaching import ARXDirectTeachingProvider
 from .arx_kinesthetic import ARXKinestheticProvider
 from .base import RobotProvider
 from .g1_sonic import G1SONICProvider
+from .sim import SimProvider
 from .tianji import TianjiProvider
 
 _PROVIDERS: dict[str, RobotProvider] = {
@@ -20,6 +21,7 @@ _PROVIDERS: dict[str, RobotProvider] = {
     "arx_direct_teaching": ARXDirectTeachingProvider(),
     "arx_kinesthetic": ARXKinestheticProvider(),
     "g1_sonic": G1SONICProvider(),
+    "sim": SimProvider(),
     "tianji": TianjiProvider(),
 }
 
@@ -78,6 +80,9 @@ class RuntimeCatalog:
             {
                 **runtime.public(),
                 "conversion_capabilities": provider_capabilities(
+                    self.provider(runtime), runtime.profile
+                ),
+                "service_capabilities": provider_service_capabilities(
                     self.provider(runtime), runtime.profile
                 ),
             }
